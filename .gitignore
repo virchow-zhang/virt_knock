@@ -16,6 +16,7 @@ tf_list.txt
 trrust_*.txt
 # Dev scripts
 test_*.py
+!tests/test_*.py
 debug_*.py
 summary_enrichment.py
 run_enrichment.py

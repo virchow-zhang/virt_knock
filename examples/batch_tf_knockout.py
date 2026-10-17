@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
-"""Batch TF virtual knockout pipeline.
+"""Batch TF virtual knockout pipeline (scTenifoldKnk 2.0 workflow).
 
-Runs QC once, builds shared PC networks & WT tensor (cached), then loops over
-all QC-passing TFs: virtual knockout → manifold alignment → differential
-regulation → enrichment (GSEA + ORA).
+Runs QC (+ CPM normalization) once, builds a shared PC network ensemble and WT
+tensor (cached), then:
 
-Resume-friendly: skips TFs already processed.
+* ``--ma-method heat`` (default): reads the perturbation distances of **all**
+  TFs from one heat kernel of the WT network (scTenifoldKnk 2.0
+  ``hkManifoldAlignment``);
+* ``--ma-method manifold``: runs one manifold alignment per TF (the original
+  route, exact but much slower for large TF lists).
+
+Per TF it computes the differential regulation table (Box-Cox Z / chi-square /
+FDR / predicted direction) and, optionally, GSEA + ORA enrichment.
+
+Resume-friendly: skips TFs whose ``d_regulation.csv`` already exists.
 
 Examples:
-  # Use a TF list file
-  python examples/batch_tf_knockout.py \\
-      --matrix expr_matrix.csv.gz \\
-      --output ./output_batch \\
-      --tf-list tf_list.txt
+  # Heat-kernel TF screen with enrichment
+  python examples/batch_tf_knockout.py -m expr.csv.gz -o ./out --tf-list tf_list.txt
 
-  # Auto-download TFs from Enrichr libraries
-  python examples/batch_tf_knockout.py \\
-      --matrix expr_matrix.csv.gz \\
-      --output ./output_batch \\
-      --tf-source TRRUST_Transcription_Factors_2019 ENCODE_and_ChEA_Consensus_TFs_from_ChIP-X
+  # Manifold alignment per TF (slower)
+  python examples/batch_tf_knockout.py -m expr.csv.gz -o ./out -l tfs.txt \
+      --ma-method manifold
+
+  # GPU-only mode (skip enrichment)
+  python examples/batch_tf_knockout.py -m expr.csv.gz -o ./out -l tfs.txt --no-enrich
+
+  # Auto-discover TFs from Enrichr libraries
+  python examples/batch_tf_knockout.py -m expr.csv.gz -o ./out \
+      --tf-source TRRUST_Transcription_Factors_2019
 """
 
 import argparse
@@ -37,29 +47,23 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-from virt_knock import (
-    run_qc,
+from virt_knock import (  # noqa: E402
     build_pc_networks,
-    tensor_decompose_mean,
-    strict_direction,
-    virtual_knockout,
-    manifold_alignment,
-    differential_regulation,
+    cpm_normalize,
+    differential_regulation_from_distances,
     run_enrichment_all,
+    run_qc,
+    scTenifoldKnkCUDA,
+    strict_direction,
+    tensor_decompose_mean,
 )
 
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="Batch TF virtual knockout pipeline",
+        description="Batch TF virtual knockout pipeline (scTenifoldKnk 2.0)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  python examples/batch_tf_knockout.py -m expr.csv.gz -o ./out -l tfs.txt
-  python examples/batch_tf_knockout.py -m expr.csv.gz -o ./out --no-enrich
-  python examples/batch_tf_knockout.py -m expr.csv.gz -o ./out \\
-      --tf-source TRRUST_Transcription_Factors_2019
-        """,
+        epilog=__doc__,
     )
     p.add_argument("-m", "--matrix", required=True,
                    help="Path to expression matrix CSV/CSV.GZ (genes x cells)")
@@ -72,15 +76,32 @@ Examples:
                    default=["TRRUST_Transcription_Factors_2019",
                             "ENCODE_and_ChEA_Consensus_TFs_from_ChIP-X",
                             "ENCODE_TF_ChIP-seq_2015"],
-                   help="Enrichr library names for TF discovery (default: TRRUST + ENCODE/ChEA + ENCODE 2015)")
+                   help="Enrichr library names for TF discovery")
     p.add_argument("--no-enrich", dest="enrich", action="store_false", default=True,
                    help="Skip enrichment analysis")
     p.add_argument("--gsea-libs", nargs="+",
-                   default=["GO_Biological_Process_2023", "KEGG_2021_Human", "Reactome_2022"],
-                   help="GSEA library names (default: GO_BP + KEGG_Human + Reactome)")
+                   default=["GO_Biological_Process_2023", "KEGG_2021_Human",
+                            "Reactome_2022"],
+                   help="GSEA library names")
     p.add_argument("--ora-libs", nargs="+",
-                   default=["GO_Biological_Process_2023", "KEGG_2021_Human", "Reactome_2022"],
+                   default=["GO_Biological_Process_2023", "KEGG_2021_Human",
+                            "Reactome_2022"],
                    help="ORA library names")
+    p.add_argument("--ma-method", choices=["heat", "manifold"], default="heat",
+                   help="WT/KO comparison: one heat kernel for all TF knockouts "
+                        "(default) or one manifold alignment per TF")
+    p.add_argument("--heat-t", type=float, default=10.0,
+                   help="Heat-kernel diffusion time (default: 10)")
+    p.add_argument("--direction", dest="direction", action="store_true",
+                   default=True, help="Predict response directions (default: on)")
+    p.add_argument("--no-direction", dest="direction", action="store_false",
+                   help="Do not predict response directions")
+    p.add_argument("--direction-t", type=float, default=5.0,
+                   help="Direction-kernel diffusion time (default: 5)")
+    p.add_argument("--regress-lib-size", action="store_true",
+                   help="Regress log library size out before the direction kernel")
+    p.add_argument("--no-cpm", dest="cpm", action="store_false", default=True,
+                   help="Skip CPM normalization (input already normalized)")
     p.add_argument("-n", "--n-nets", type=int, default=10,
                    help="Number of bootstrap PC networks (default: 10)")
     p.add_argument("-s", "--n-samp-cells", type=int, default=None,
@@ -89,19 +110,24 @@ Examples:
                    help="PC components per gene regression (default: 3)")
     p.add_argument("--q-thresh", type=float, default=0.95,
                    help="Quantile threshold for edge pruning (default: 0.95)")
+    p.add_argument("--ma-dim", type=int, default=2,
+                   help="Manifold alignment dimension (manifold route only)")
     p.add_argument("--min-lib-size", type=float, default=1000,
                    help="Min library size per cell (default: 1000)")
     p.add_argument("--min-percent", type=float, default=0.01,
                    help="Min fraction of cells expressing a gene (default: 0.01)")
     p.add_argument("--min-exp-avg", type=float, default=0.01,
                    help="Min mean expression (default: 0.01)")
-    p.add_argument("--ma-dim", type=int, default=2,
-                   help="Manifold alignment dimension (default: 2)")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--sep", default=None,
+                   help="Input field separator (default: ','; tab for .tsv/.txt files)")
+    p.add_argument("--transpose", choices=["auto", "never", "always"], default="auto",
+                   help="Transpose a cells x genes input (default: auto, transpose "
+                        "when there are more columns than rows)")
     p.add_argument("--no-resume", action="store_true",
                    help="Force re-run all TFs (ignore cached results)")
     p.add_argument("--force-wt", action="store_true",
-                   help="Force rebuild WT tensor (ignore cache)")
+                   help="Force rebuild of the WT network (ignore cache)")
     return p.parse_args()
 
 
@@ -114,50 +140,81 @@ def discover_tfs_from_enrichr(library_names, qc_genes):
         try:
             lib = gseapy.parser.get_library(name=lib_name)
             for key in lib:
-                tf_name = key.split(" ")[0].upper()
-                tf_set.add(tf_name)
-            print(f"    {lib_name}: {len(lib)} entries → {len(tf_set)} unique TFs")
-        except Exception as e:
-            print(f"    {lib_name} download failed: {e}")
+                tf_set.add(key.split(" ")[0].upper())
+            print(f"    {lib_name}: {len(lib)} entries -> {len(tf_set)} unique TFs")
+        except Exception as exc:
+            print(f"    {lib_name} download failed: {exc}")
 
     qc_upper = {g.upper(): g for g in qc_genes}
-    qc_tfs = sorted(qc_upper[tf] for tf in sorted(tf_set) if tf in qc_upper)
-    return qc_tfs
+    return sorted(qc_upper[tf] for tf in sorted(tf_set) if tf in qc_upper)
 
 
 def load_tfs_from_file(tf_path, qc_genes):
-    """Load TF list from file and cross-reference with QC genes."""
-    with open(tf_path) as f:
-        all_tfs = sorted(set(line.strip() for line in f if line.strip()))
+    with open(tf_path) as handle:
+        all_tfs = sorted({line.strip() for line in handle if line.strip()})
     qc_lower = {g.lower(): g for g in qc_genes}
-    qc_tfs = [qc_lower[tf.lower()] for tf in all_tfs if tf.lower() in qc_lower]
-    return qc_tfs
+    return [qc_lower[tf.lower()] for tf in all_tfs if tf.lower() in qc_lower]
+
+
+def build_wt_network(counts, args):
+    """Build (or load) the WT network: networks -> mean -> direction -> transpose."""
+    print(f"\n[4] Building {args.n_nets} PC networks ...")
+    t0 = time.perf_counter()
+    networks = build_pc_networks(
+        counts,
+        n_nets=args.n_nets,
+        n_samp_cells=args.n_samp_cells,
+        n_comp=args.n_comp,
+        q=args.q_thresh,
+        random_state=args.seed,
+    )
+    print(f"    Built {len(networks)} networks in {time.perf_counter()-t0:.1f}s")
+
+    print("\n[5] Building WT tensor (bootstrap mean) ...")
+    t0 = time.perf_counter()
+    wt = tensor_decompose_mean(networks, counts.index.to_numpy())
+    del networks
+    gc.collect()
+    import torch
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    wt_arr = strict_direction(wt.values, 0.0).T.copy()
+    np.fill_diagonal(wt_arr, 0)
+    wt = pd.DataFrame(wt_arr, index=wt.index, columns=wt.columns)
+    print(f"    WT network: {wt.shape}, non-zero edges: {(wt.values != 0).sum():,}")
+    print(f"    Wall time: {time.perf_counter()-t0:.1f}s")
+    return wt
 
 
 def main():
     args = parse_args()
     os.makedirs(args.output, exist_ok=True)
 
-    # ── Header ────────────────────────────────────────────────────────────
     print("=" * 70)
-    print("  Batch TF Virtual Knockout Pipeline")
-    print("  scTenifoldKnk - CUDA Native")
+    print("  Batch TF Virtual Knockout Pipeline (scTenifoldKnk 2.0 workflow)")
     print("=" * 70)
     print(f"  Started:     {datetime.now():%Y-%m-%d %H:%M:%S}")
     print(f"  Matrix:      {args.matrix}")
     print(f"  Output:      {args.output}")
     print(f"  N nets:      {args.n_nets}")
-    print(f"  N samp:      {'ALL' if args.n_samp_cells is None else args.n_samp_cells}")
+    print(f"  Alignment:   {args.ma_method}")
+    print(f"  Direction:   {'ON' if args.direction else 'OFF'}")
+    print(f"  CPM:         {'ON' if args.cpm else 'OFF'}")
     print(f"  Enrichment:  {'ON' if args.enrich else 'OFF'}")
 
-    # ── 1. Load ───────────────────────────────────────────────────────────
+    # ── 1. Load ──────────────────────────────────────────────────────────
     print("\n[1] Loading expression matrix ...")
-    data = pd.read_csv(args.matrix, index_col=0)
-    if data.shape[1] > data.shape[0]:
+    sep = args.sep
+    if sep is None:
+        sep = "\t" if args.matrix.lower().endswith((".tsv", ".txt")) else ","
+    data = pd.read_csv(args.matrix, sep=sep, index_col=0)
+    if args.transpose == "always" or (
+            args.transpose == "auto" and data.shape[1] > data.shape[0]):
         data = data.T
     print(f"    Loaded: {data.shape[0]:,} genes x {data.shape[1]:,} cells")
 
-    # ── 2. QC ─────────────────────────────────────────────────────────────
+    # ── 2. QC + CPM ──────────────────────────────────────────────────────
     print("\n[2] Running QC ...")
     qc_kws = {
         "min_lib_size": args.min_lib_size,
@@ -173,95 +230,83 @@ def main():
     qc_data.to_csv(qc_matrix_path, compression="gzip")
     print(f"    Saved QC matrix: {qc_matrix_path}")
 
-    # ── 3. Identify TFs ───────────────────────────────────────────────────
-    print("\n[3] Identifying transcription factors ...")
+    print("\n[3] CPM normalization ...")
+    counts = cpm_normalize(qc_data) if args.cpm else qc_data.copy()
+    print(f"    Normalized matrix: {counts.shape[0]:,} genes x {counts.shape[1]:,} cells")
 
+    # ── 3. Identify TFs ──────────────────────────────────────────────────
+    print("\n[3b] Identifying transcription factors ...")
     if args.tf_list:
         print(f"    Loading TFs from: {args.tf_list}")
         qc_tfs = load_tfs_from_file(args.tf_list, qc_data.index)
     else:
         print(f"    Discovering TFs from Enrichr: {args.tf_source}")
         qc_tfs = discover_tfs_from_enrichr(args.tf_source, qc_data.index)
-
     print(f"    TFs passing QC in matrix: {len(qc_tfs)}")
-
-    with open(os.path.join(args.output, "qc_tf_list.txt"), "w") as f:
-        for t in qc_tfs:
-            f.write(t + "\n")
-
+    with open(os.path.join(args.output, "qc_tf_list.txt"), "w") as handle:
+        handle.write("\n".join(qc_tfs) + "\n")
     if not qc_tfs:
         print("ERROR: No TFs passed QC. Exiting.")
         sys.exit(1)
 
-    print(f"    First 30 TFs: {qc_tfs[:30]}")
-
-    # ── 4/5. Build WT tensor (cached) ─────────────────────────────────────
+    # ── 4/5. Build or load the WT network ────────────────────────────────
     wt_path = os.path.join(args.output, "WT_tensor.csv.gz")
-
     if os.path.exists(wt_path) and not args.force_wt:
-        print(f"\n[4/5] WT tensor already cached, loading ...")
-        wt_tensor = pd.read_csv(wt_path, index_col=0)
-        print(f"    Loaded WT tensor: {wt_tensor.shape}")
+        print(f"\n[4/5] WT network already cached, loading ...")
+        wt = pd.read_csv(wt_path, index_col=0)
+        wt.index = wt.index.astype(str)
+        wt.columns = wt.columns.astype(str)
+        print(f"    Loaded WT network: {wt.shape}")
     else:
-        print(f"\n[4] Building {args.n_nets} PC networks ...")
-        print(f"    n_genes={qc_data.shape[0]}, n_cells={qc_data.shape[1]}, n_comp={args.n_comp}")
-
-        gene_names = qc_data.index.to_numpy()
-        t0 = time.perf_counter()
-        networks = build_pc_networks(
-            qc_data,
-            n_nets=args.n_nets,
-            n_samp_cells=args.n_samp_cells,
-            n_comp=args.n_comp,
-            q=args.q_thresh,
-            random_state=args.seed,
-        )
-        elapsed = time.perf_counter() - t0
-        print(f"    Built {len(networks)} networks in {elapsed:.1f}s ({elapsed/3600:.2f}h)")
-
-        print("\n[5] Building WT tensor (mean of networks) ...")
-        t0 = time.perf_counter()
-        wt_tensor = tensor_decompose_mean(networks, gene_names)
-        del networks
-
-        gc.collect()
-        import torch
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            try:
-                torch.cuda.reset_peak_memory_stats()
-            except Exception:
-                pass
-            try:
-                print(f"    GPU memory: {torch.cuda.memory_allocated()/1e9:.2f} GB allocated, "
-                      f"{torch.cuda.memory_reserved()/1e9:.2f} GB reserved")
-            except Exception:
-                pass
-
-        wt_arr = strict_direction(wt_tensor.values, 0.0).T.copy()
-        np.fill_diagonal(wt_arr, 0)
-        wt_tensor = pd.DataFrame(wt_arr, index=wt_tensor.index, columns=wt_tensor.columns)
-
-        nnz = (wt_tensor.values != 0).sum()
-        print(f"    WT tensor: {wt_tensor.shape}, non-zero edges: {nnz:,}")
-        print(f"    Wall time: {time.perf_counter() - t0:.1f}s")
-
-        wt_tensor.to_csv(wt_path, compression="gzip")
+        wt = build_wt_network(counts, args)
+        wt.to_csv(wt_path, compression="gzip")
         print(f"    Saved: {wt_path}")
 
-    # ── 5. Batch KO loop ──────────────────────────────────────────────────
-    if args.no_resume:
-        done = set()
-    else:
-        done = set()
-        for d in os.listdir(args.output):
-            reg_path = os.path.join(args.output, d, f"knockout_{d}_d_regulation.csv")
-            if os.path.isdir(os.path.join(args.output, d)) and os.path.exists(reg_path):
-                done.add(d)
-
+    # ── 5. Perturb the pending TFs ───────────────────────────────────────
+    done = set()
+    if not args.no_resume:
+        for entry in os.listdir(args.output):
+            reg_path = os.path.join(args.output, entry,
+                                    f"knockout_{entry}_d_regulation.csv")
+            if os.path.isdir(os.path.join(args.output, entry)) and os.path.exists(reg_path):
+                done.add(entry)
     pending = [tf for tf in qc_tfs if tf not in done]
     print(f"\n    Already done: {len(done)}  |  Pending: {len(pending)}")
+    if not pending:
+        print("Nothing to do.")
+        return
 
+    # Reuse the pipeline class for the heat kernel / direction kernel, but with
+    # the already-built WT network (prepare() caches on self.wt_tensor).
+    sc = scTenifoldKnkCUDA(
+        data=qc_data,
+        ko_genes=None,
+        transcriptome_wide=True,
+        ma_method=args.ma_method,
+        ma_heat_t=args.heat_t,
+        direction=args.direction,
+        direction_t=args.direction_t,
+        regress_lib_size=args.regress_lib_size,
+        cpm=args.cpm,
+        ma_dim=args.ma_dim,
+        n_nets=args.n_nets,
+        n_samp_cells=args.n_samp_cells,
+        n_comp=args.n_comp,
+        q=args.q_thresh,
+        random_state=args.seed,
+    )
+    sc.qc_counts = qc_data
+    sc.wt_tensor = wt
+
+    print(f"\n[6] Computing TF perturbation profiles ({args.ma_method}) ...")
+    t0 = time.perf_counter()
+    tw = sc.run_transcriptome_wide(target_genes=pending)
+    print(f"    Profiles ready in {time.perf_counter()-t0:.1f}s")
+
+    direction_scores = (tw.metadata.get("direction_scores")
+                        if isinstance(tw.metadata, dict) else None)
+
+    # ── 6. Differential regulation + enrichment per TF ───────────────────
     results_summary = {}
     failed = []
     log_lines = []
@@ -272,47 +317,45 @@ def main():
         print(f"\n{'=' * 70}")
         print(f"  [{i+1}/{len(pending)}] KO: {tf}")
         print(f"{'=' * 70}")
-
         try:
             t0 = time.perf_counter()
-            ko_tensor = virtual_knockout(wt_tensor, [tf])
-            print(f"    [KO] {time.perf_counter() - t0:.1f}s")
-
-            t0 = time.perf_counter()
-            ma_result = manifold_alignment(wt_tensor, ko_tensor, d=args.ma_dim)
-            print(f"    [MA] {time.perf_counter() - t0:.1f}s")
-
-            t0 = time.perf_counter()
-            d_reg = differential_regulation(ma_result, n_ko_genes=1, ko_genes=[tf])
-            print(f"    [DR] {time.perf_counter() - t0:.1f}s")
-            del ma_result
+            distances = tw.distances.loc[tf]
+            noise_level = float(
+                np.sqrt(np.finfo(float).eps) * np.max(np.abs(distances.to_numpy()))
+            )
+            score = (direction_scores.loc[tf]
+                     if direction_scores is not None else None)
+            d_reg = differential_regulation_from_distances(
+                distances,
+                gene_names=list(distances.index),
+                ko_genes=[tf],
+                noise_level=noise_level,
+                direction=score,
+            )
+            print(f"    [DR] {time.perf_counter()-t0:.1f}s")
 
             os.makedirs(tf_dir, exist_ok=True)
             reg_path = os.path.join(tf_dir, f"knockout_{tf}_d_regulation.csv")
             d_reg.to_csv(reg_path, index=False)
 
-            n_sig = (d_reg["adjusted_p-value"] < 0.05).sum()
+            n_sig = int((d_reg["adjusted_p-value"] < 0.05).sum())
             results_summary[tf] = {"n_sig": n_sig, "n_total": len(d_reg)}
-
-            log_line = (
-                f"{tf}\t{n_sig}\t{len(d_reg)}\t"
-                f"{d_reg.iloc[0]['Gene']}\t{d_reg.iloc[0]['p-value']:.2e}\t"
+            log_lines.append(
+                f"{tf}\t{n_sig}\t{len(d_reg)}\t{d_reg.iloc[0]['Gene']}\t"
+                f"{d_reg.iloc[0]['p-value']:.2e}\t"
                 f"{'OK' if not args.enrich else 'OK+ENRICH'}"
             )
-            log_lines.append(log_line)
             print(f"    Sig genes: {n_sig}/{len(d_reg)} (adj.p < 0.05)")
 
             if args.enrich:
-                enrich_dir = os.path.join(tf_dir, "enrichment")
                 run_enrichment_all(
                     dreg_df=d_reg,
-                    out_dir=enrich_dir,
+                    out_dir=os.path.join(tf_dir, "enrichment"),
                     gsea_libraries=args.gsea_libs,
                     ora_libraries=args.ora_libs,
                     verbose=True,
                 )
             del d_reg
-
         except Exception as exc:
             print(f"    FAILED: {exc}")
             traceback.print_exc()
@@ -320,35 +363,34 @@ def main():
             log_lines.append(f"{tf}\t0\t0\tN/A\tN/A\tFAILED:{exc}")
 
         if (i + 1) % 5 == 0:
-            with open(os.path.join(args.output, "batch_log.tsv"), "w") as f:
-                f.write("TF\tn_sig\tn_total\ttop_gene\ttop_pval\tstatus\n")
-                f.write("\n".join(log_lines) + "\n")
+            with open(os.path.join(args.output, "batch_log.tsv"), "w") as handle:
+                handle.write("TF\tn_sig\tn_total\ttop_gene\ttop_pval\tstatus\n")
+                handle.write("\n".join(log_lines) + "\n")
             print(f"    [Log saved at {i+1}/{len(pending)}]")
 
     total_elapsed = time.perf_counter() - t_start
 
-    # ── Final summary ─────────────────────────────────────────────────────
+    # ── Final summary ────────────────────────────────────────────────────
     print(f"\n{'=' * 70}")
-    print(f"  BATCH COMPLETE")
+    print("  BATCH COMPLETE")
     print(f"  Finished:   {datetime.now():%Y-%m-%d %H:%M:%S}")
     print(f"  Processed:  {len(pending) - len(failed)}/{len(pending)}")
-    print(f"  Total KO time: {total_elapsed/3600:.1f}h ({total_elapsed:.0f}s)")
+    print(f"  Total DR time: {total_elapsed/3600:.1f}h ({total_elapsed:.0f}s)")
     if failed:
         print(f"  Failed TFs: {failed}")
     print(f"{'=' * 70}")
 
-    with open(os.path.join(args.output, "batch_log.tsv"), "w") as f:
-        f.write("TF\tn_sig\tn_total\ttop_gene\ttop_pval\tstatus\n")
-        f.write("\n".join(log_lines) + "\n")
-
-    with open(os.path.join(args.output, "batch_summary.tsv"), "w") as f:
-        f.write("TF\tn_sig\tn_total\n")
+    with open(os.path.join(args.output, "batch_log.tsv"), "w") as handle:
+        handle.write("TF\tn_sig\tn_total\ttop_gene\ttop_pval\tstatus\n")
+        handle.write("\n".join(log_lines) + "\n")
+    with open(os.path.join(args.output, "batch_summary.tsv"), "w") as handle:
+        handle.write("TF\tn_sig\tn_total\n")
         for tf, info in sorted(results_summary.items()):
-            f.write(f"{tf}\t{info['n_sig']}\t{info['n_total']}\n")
+            handle.write(f"{tf}\t{info['n_sig']}\t{info['n_total']}\n")
 
     print(f"\n  Log:     {os.path.join(args.output, 'batch_log.tsv')}")
     print(f"  Summary: {os.path.join(args.output, 'batch_summary.tsv')}")
-    print(f"\n  Done.")
+    print("\n  Done.")
 
 
 if __name__ == "__main__":

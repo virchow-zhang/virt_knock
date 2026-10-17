@@ -11,27 +11,99 @@ import pandas as pd
 from .core import scTenifoldKnkCUDA
 
 
+def _resolve_genes(requested, index):
+    """Case-insensitive gene-name resolution; returns resolved + missing."""
+    resolved, missing = [], []
+    for gene in requested:
+        if gene in index:
+            resolved.append(gene)
+        else:
+            matches = [x for x in index if str(x).upper() == str(gene).upper()]
+            if matches:
+                print(f"  Note: '{gene}' -> '{matches[0]}'")
+                resolved.append(matches[0])
+            else:
+                missing.append(gene)
+    return resolved, missing
+
+
+def _read_signature(path, sep):
+    """Read a reference signature from a two-column gene/score file."""
+    frame = pd.read_csv(path, sep=sep)
+    if frame.shape[1] == 1:
+        series = pd.read_csv(path, sep=sep, index_col=0).iloc[:, 0]
+    else:
+        gene_col, score_col = frame.columns[0], frame.columns[1]
+        series = pd.Series(
+            frame[score_col].to_numpy(dtype=float),
+            index=frame[gene_col].astype(str),
+        )
+    return series.dropna()
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="virt_knock — CUDA-native single-cell virtual gene knockout",
+        prog="virt_knock",
+        description="virt_knock - CUDA-native single-cell virtual gene knockout",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
+  # Single knockout with direction of the response (scTenifoldKnk 2.0)
   virt_knock -i expr.tsv -g ETS1
-  virt_knock -i expr.tsv -g ETS1 -n 10 -c 500
-  virt_knock -i expr.tsv -g ETS1,FOXP3 --all-cells --no-bootstrap
+
+  # Heat manifold alignment for one knockout
+  virt_knock -i expr.tsv -g ETS1 --ma-method heat
+
+  # Transcriptome-wide perturbation from one heat kernel
+  virt_knock -i expr.tsv --transcriptome-wide
+
+  # Transcriptome-wide for selected genes, ranked against a signature
+  virt_knock -i expr.tsv --transcriptome-wide -g ETS1,FOXP3 \\
+      --signature disease_vs_control.tsv
+
+  # Multi-gene knockout, no CPM (input already normalized), enrichment
+  virt_knock -i expr.tsv -g ETS1,FOXP3 --no-cpm --enrich
 """,
     )
     parser.add_argument("-i", "--input", required=True,
-                        help="Path to expression matrix (tsv/csv, genes × cells)")
-    parser.add_argument("-g", "--genes", required=True,
-                        help="Gene name(s) to knock out (comma-separated)")
+                        help="Path to expression matrix (tsv/csv, genes x cells)")
+    parser.add_argument("-g", "--genes", default=None,
+                        help="Gene name(s) to knock out (comma-separated). "
+                             "Required unless --transcriptome-wide is used.")
     parser.add_argument("-o", "--output", default="./output",
-                        help="Output directory (default: ./output_TAG_TIMESTAMP)")
+                        help="Base output directory (timestamped by default)")
     parser.add_argument("--no-timestamp", action="store_true",
                         help="Do not append timestamp to output directory")
+    parser.add_argument("--transcriptome-wide", action="store_true",
+                        help="Perturb every gene (or the -g subset) separately")
+    parser.add_argument("--ma-method", choices=["manifold", "heat"], default=None,
+                        help="WT/KO comparison: 'manifold' or 'heat' "
+                             "(default: manifold for single knockouts, "
+                             "heat for transcriptome-wide)")
+    parser.add_argument("--heat-t", type=float, default=10.0,
+                        help="Diffusion time of the heat kernel (default: 10)")
+    parser.add_argument("--direction", dest="direction", action="store_true",
+                        default=True, help="Predict the direction (default: on)")
+    parser.add_argument("--no-direction", dest="direction", action="store_false",
+                        help="Do not predict the direction of the response")
+    parser.add_argument("--direction-t", type=float, default=5.0,
+                        help="Diffusion time of the direction kernel (default: 5)")
+    parser.add_argument("--regress-lib-size", action="store_true",
+                        help="Regress log library size out of expression before "
+                             "the direction kernel (for data sets in which all "
+                             "genes are predicted down)")
+    parser.add_argument("--empirical-null", action="store_true",
+                        help="Use the robust empirical null for p-values "
+                             "(approximation of scTenifoldKnk's dr_empiricalNull)")
+    parser.add_argument("--no-cpm", dest="cpm", action="store_false",
+                        default=True,
+                        help="Skip CPM normalization (input already normalized)")
+    parser.add_argument("--signature", default=None,
+                        help="Transcriptome-wide only: gene/score table used to "
+                             "rank knockouts and draw a perturbation map")
     parser.add_argument("--enrich", action="store_true",
-                        help="Run enrichment analysis (GSEA + ORA) after knockout")
+                        help="Run enrichment analysis (GSEA + ORA) after a "
+                             "single knockout")
     parser.add_argument("--species", default=None,
                         choices=["human", "mouse"],
                         help="Species for enrichment databases (default: human)")
@@ -58,70 +130,97 @@ Examples:
     parser.add_argument("--min-percent", type=float, default=0.05,
                         help="Min fraction of cells expressing a gene (default: 0.05)")
     parser.add_argument("--sep", default="\t",
-                        help="Field separator in input file (default: tab)")
+                        help="Field separator in the input file (default: tab)")
 
     args = parser.parse_args()
+
+    if not args.transcriptome_wide and not args.genes:
+        parser.error("-g/--genes is required unless --transcriptome-wide is used")
+    if args.signature and not args.transcriptome_wide:
+        parser.error("--signature can only be used with --transcriptome-wide")
 
     # Resolve arguments
     n_samp_cells = None if (args.all_cells or args.no_bootstrap) else args.n_cells
     n_nets = args.n_nets
-    ko_genes = [g.strip() for g in args.genes.split(",")]
+    requested = ([g.strip() for g in args.genes.split(",") if g.strip()]
+                 if args.genes else [])
+
+    if args.transcriptome_wide and args.enrich:
+        parser.error("--enrich is not supported together with --transcriptome-wide")
 
     # Defaults warning
     if not args.all_cells and not args.no_bootstrap and n_samp_cells <= 500:
         print(f"  [!] Subsampling {n_samp_cells} cells may miss KO gene effects.")
-        print(f"      Consider --all-cells or -c with a larger value for robust results.")
+        print("      Consider --all-cells or a larger -c for robust results.")
 
     # Timestamped output directory
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    if args.transcriptome_wide:
+        tag = "transcriptome_wide" + ("_subset" if requested else "")
+    else:
+        tag = "_".join(args.genes.split(",")[:3])
     if not args.no_timestamp:
-        tag = "_".join(ko_genes[:3])
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         args.output = os.path.join(args.output, f"{tag}_n{n_nets}_{ts}")
 
-    print("=" * 60)
-    print("  virt_knock — CUDA Virtual Gene Knockout")
-    print("=" * 60)
+    print("=" * 62)
+    print("  virt_knock - CUDA Virtual Gene Knockout (scTenifoldKnk 2.0 workflow)")
+    print("=" * 62)
     print(f"  Input:      {args.input}")
-    print(f"  KO genes:   {ko_genes}")
-    print(f"  N networks: {n_nets}  |  Cells/sample: {'ALL' if n_samp_cells is None else n_samp_cells}")
+    if args.transcriptome_wide:
+        print(f"  Mode:       transcriptome-wide "
+              f"({'all genes' if not requested else 'subset: ' + ', '.join(requested)})")
+    else:
+        print(f"  KO genes:   {requested}")
+    print(f"  N networks: {n_nets}  |  "
+          f"Cells/sample: {'ALL' if n_samp_cells is None else n_samp_cells}")
+    print(f"  Alignment:  {args.ma_method or ('heat' if args.transcriptome_wide else 'manifold')}"
+          f"  |  Direction: {'on' if args.direction else 'off'}")
     print(f"  Output:     {args.output}")
     if args.enrich:
-        species_label = args.species or "human"
-        print(f"  Enrichment: GSEA + ORA ({species_label}: GO, KEGG, Reactome)")
-    print("=" * 60)
+        print(f"  Enrichment: GSEA + ORA ({args.species or 'human'}: GO, KEGG, Reactome)")
+    print("=" * 62)
 
     # Load data
     print("\n[1] Loading data ...")
     sep = "\t" if args.sep.lower() in ("tab", "\\t", "\t") else args.sep
     data = pd.read_csv(args.input, sep=sep, index_col=0)
-    print(f"  Loaded: {data.shape[0]} genes × {data.shape[1]} cells")
+    print(f"  Loaded: {data.shape[0]} genes x {data.shape[1]} cells")
 
-    # Check KO genes (case-insensitive)
-    resolved = []
-    for g in ko_genes:
-        if g in data.index:
-            resolved.append(g)
-        else:
-            matches = [x for x in data.index if x.upper() == g.upper()]
-            if matches:
-                print(f"  Note: '{g}' → '{matches[0]}'")
-                resolved.append(matches[0])
-            else:
-                print(f"  Warning: '{g}' not found, skipping")
-    if not resolved:
+    # Resolve KO / target genes (case-insensitive)
+    resolved, missing = _resolve_genes(requested, data.index) if requested else ([], [])
+    if missing:
+        print(f"  Warning: genes not found and skipped: {missing}")
+    if not args.transcriptome_wide and not resolved:
         print("  ERROR: no valid KO genes found")
         sys.exit(1)
+
+    if args.signature and os.path.exists(args.signature):
+        signature = _read_signature(args.signature, sep)
+        print(f"  Signature: {len(signature)} genes from {args.signature}")
+    elif args.signature:
+        print(f"  ERROR: signature file not found: {args.signature}")
+        sys.exit(1)
+    else:
+        signature = None
 
     # Run pipeline
     sc = scTenifoldKnkCUDA(
         data=data,
-        ko_genes=resolved,
+        ko_genes=resolved or None,
         n_nets=n_nets,
         n_samp_cells=n_samp_cells,
         n_comp=args.n_comp,
         q=args.q,
         strict_lambda=args.strict_lambda,
         ma_dim=args.ma_dim,
+        ma_method=args.ma_method,
+        ma_heat_t=args.heat_t,
+        direction=args.direction,
+        direction_t=args.direction_t,
+        regress_lib_size=args.regress_lib_size,
+        empirical_null=args.empirical_null,
+        cpm=args.cpm,
+        transcriptome_wide=args.transcriptome_wide,
         random_state=args.seed,
         qc_kws={
             "min_lib_size": args.min_lib_size,
@@ -132,30 +231,52 @@ Examples:
         },
     )
 
-    t0 = time.perf_counter()
-    result = sc.run()
-    elapsed = time.perf_counter() - t0
-
-    # Save
     os.makedirs(args.output, exist_ok=True)
-    gene_tag = "_".join(resolved[:3])
-    reg_path = os.path.join(args.output, f"knockout_{gene_tag}_d_regulation.csv")
-    result.to_csv(reg_path)
-    print(f"\n  Results saved to: {reg_path}")
+    t0 = time.perf_counter()
 
-    # Summary
-    print(f"\n{'=' * 60}")
-    print(f"  Top 20 differentially regulated genes:")
-    print(f"{'=' * 60}")
-    print(result.head(20).to_string())
-    print(f"\n  Total wall time: {elapsed:.1f}s")
+    if args.transcriptome_wide:
+        result = sc.run_transcriptome_wide(target_genes=resolved or None)
+        distances_path = os.path.join(args.output, "perturbation_distances.csv")
+        result.distances.to_csv(distances_path)
+        print(f"\n  Perturbation distances saved to: {distances_path}")
+        if result.directions is not None:
+            directions_path = os.path.join(args.output, "perturbation_directions.csv")
+            result.directions.to_csv(directions_path)
+            print(f"  Perturbation directions saved to: {directions_path}")
 
-    # Enrichment (optional)
-    if args.enrich:
-        from .enrichment import run_enrichment_all
-        run_enrichment_all(
-            dreg_df=result,
-            out_dir=os.path.join(args.output, "enrichment"),
-            species=args.species,
-            verbose=True,
-        )
+        if signature is not None:
+            from .perturbation import perturbation_map
+
+            sig_path = os.path.join(args.output, "perturbation_map.png")
+            table = perturbation_map(
+                result.distances, result.directions, signature,
+                genes=resolved or None, plot=True, save_path=sig_path,
+            )
+            table_path = os.path.join(args.output, "perturbation_map.csv")
+            table.to_csv(table_path)
+            print(f"\n  Top knockouts reproducing the signature:")
+            print(table.head(10).to_string(index=False))
+            print(f"\n  Perturbation map saved to: {sig_path}")
+            print(f"  Ranking saved to: {table_path}")
+    else:
+        result = sc.run()
+        gene_tag = "_".join(resolved[:3])
+        reg_path = os.path.join(args.output, f"knockout_{gene_tag}_d_regulation.csv")
+        result.to_csv(reg_path)
+        print(f"\n  Results saved to: {reg_path}")
+
+        print(f"\n{'=' * 62}")
+        print("  Top 20 differentially regulated genes:")
+        print(f"{'=' * 62}")
+        print(result.head(20).to_string())
+
+        if args.enrich:
+            from .enrichment import run_enrichment_all
+            run_enrichment_all(
+                dreg_df=result,
+                out_dir=os.path.join(args.output, "enrichment"),
+                species=args.species,
+                verbose=True,
+            )
+
+    print(f"\n  Total wall time: {time.perf_counter() - t0:.1f}s")

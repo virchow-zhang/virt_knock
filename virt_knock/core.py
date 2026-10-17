@@ -1,6 +1,18 @@
 """
 Core algorithm: scTenifoldKnk pipeline with CUDA acceleration.
 
+This module implements the scTenifoldKnk 2.0 workflow:
+
+1. quality control and CPM normalization
+2. principal-component (PC) gene regulatory networks, one per cell subsample
+3. tensor decomposition (bootstrap mean; the original CP decomposition is
+   approximated by the element-wise mean for efficiency)
+4. virtual knockout: the rows of the knocked-out genes are set to zero
+5. manifold alignment (``ma_method="manifold"``) or heat-kernel manifold
+   alignment (``ma_method="heat"``, scTenifoldKnk >= 2.0)
+6. differential regulation: Box-Cox / Z-scores / chi-square test, with an
+   optional empirical null and predicted direction (scTenifoldKnk >= 2.0)
+
 Reference
 ---------
 Osorio, D., Zhong, Y., Li, G., Xu, Q., Yang, Y., Tian, Y., Chapkin, R. S.,
@@ -9,14 +21,19 @@ knockout tool for gene function predictions via single-cell gene regulatory
 network perturbation. Patterns, 3(3), 100434.
 """
 
+from __future__ import annotations
+
 import time
 import warnings
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
 import torch
 from scipy import stats
+
+if TYPE_CHECKING:  # avoid import cycles at runtime
+    from .perturbation import TranscriptomeWideResult
 
 try:
     from tqdm import tqdm
@@ -125,6 +142,34 @@ def run_qc(
     print(f"  Low-expression genes removed: {before - X.shape[0]}")
 
     return X
+
+
+# ─── 1b. CPM normalization ──────────────────────────────────────────────────
+
+def cpm_normalize(df: pd.DataFrame) -> pd.DataFrame:
+    """Counts-per-million normalization (``scTenifoldNet::cpmNormalization``).
+
+    Each cell is divided by its library size (sum over all genes) and
+    multiplied by 1e6; no log transformation is applied.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        genes x cells raw count matrix.
+
+    Returns
+    -------
+    pd.DataFrame
+        CPM-normalized matrix with the same shape and labels.
+    """
+    lib_size = df.sum(axis=0)
+    if (lib_size <= 0).any():
+        warnings.warn(
+            f"{(lib_size <= 0).sum()} cell(s) have zero library size; "
+            "their CPM values are undefined (NaN)."
+        )
+        lib_size = lib_size.replace(0, np.nan)
+    return df.div(lib_size, axis=1) * 1e6
 
 
 # ─── 2. PC Network Construction (CUDA) ──────────────────────────────────────
@@ -321,7 +366,7 @@ def tensor_decompose_mean(
     the 3rd dimension, simplified to the element-wise mean for efficiency.
     """
     if verbose:
-        _tlog(f"Averaging {len(networks)} networks → WT tensor")
+        _tlog(f"Averaging {len(networks)} networks -> WT tensor")
 
     stacked = np.stack(networks, axis=-1)
     out = stacked.mean(axis=-1)
@@ -408,7 +453,7 @@ def manifold_alignment(
     np.fill_diagonal(W, -W.sum(axis=0))
 
     if verbose:
-        _tlog(f"Eigendecomposition ({2*n}×{2*n}) on {DEVICE} ...")
+        _tlog(f"Eigendecomposition ({2*n}x{2*n}) on {DEVICE} ...")
 
     W_t = torch.from_numpy(W).to(DEVICE)
     evals, evecs = torch.linalg.eigh(W_t)
@@ -428,10 +473,195 @@ def manifold_alignment(
 
 # ─── 7. Differential Regulation ─────────────────────────────────────────────
 
+def _boxcox_transform(d_metric: np.ndarray) -> np.ndarray:
+    """Box-Cox power transform used by ``scTenifoldKnk::dRegulation()``.
+
+    Faithful port of ``MASS::boxcox(dMetric ~ 1, plot = FALSE)``:
+
+    * the response must be strictly positive; otherwise R raises an error and
+      scTenifoldKnk keeps the raw distances (``nD <- dMetric``), which is what
+      this function does too;
+    * the response is divided by its geometric mean, as MASS does to remove
+      the Jacobian from the profile likelihood;
+    * the profile log-likelihood is maximised over
+      ``seq(-2, 2, length.out = 1000)`` (zero excluded), with the Taylor
+      series of ``log(y)`` used when ``|lambda| <= 1/50``;
+    * the raw power transform of the R package is then applied:
+      ``1 / d ** lambda`` when ``lambda < 0`` and ``d ** lambda`` otherwise.
+    """
+    x = np.asarray(d_metric, dtype=float)
+    if x.size < 2 or not np.all(np.isfinite(x)) or np.any(x <= 0):
+        return x.copy()
+
+    n = x.size
+    y = x / np.exp(np.mean(np.log(x)))
+    log_y = np.log(y)
+    eps = 1.0 / 50.0
+    lambdas = np.linspace(-2.0, 2.0, 1000)
+    lambdas = lambdas[lambdas != 0.0]
+
+    best_lambda = None
+    best_ll = -np.inf
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        for lam in lambdas:
+            if abs(lam) > eps:
+                yt = (np.power(y, lam) - 1.0) / lam
+            else:
+                yt = log_y * (
+                    1.0 + (lam * log_y) / 2.0
+                    * (1.0 + (lam * log_y) / 3.0
+                       * (1.0 + (lam * log_y) / 4.0))
+                )
+            if not np.all(np.isfinite(yt)):
+                continue
+            rss = float(np.sum((yt - yt.mean()) ** 2))
+            if not np.isfinite(rss) or rss <= 0:
+                continue
+            ll = -0.5 * n * np.log(rss)
+            if ll > best_ll:
+                best_ll = ll
+                best_lambda = float(lam)
+        if best_lambda is None:
+            return x.copy()
+        if best_lambda < 0:
+            nD = 1.0 / np.power(x, best_lambda)
+        else:
+            nD = np.power(x, best_lambda)
+
+    if not np.all(np.isfinite(nD)):
+        return x.copy()
+    return nD
+
+
+def _empirical_null_pvalues(z: np.ndarray) -> np.ndarray:
+    """Upper-tail p-values under an empirical null (Efron, 2004).
+
+    The null ``N(delta, sigma)`` is estimated from the bulk of the Z-scores
+    by robust central matching: ``delta = median(z)`` and
+    ``sigma = 1.4826 * MAD(z)``.  This is an approximation of
+    ``locfdr::locfdr()`` (used by the R package), not a bit-exact port.
+    """
+    z = np.asarray(z, dtype=float)
+    finite = z[np.isfinite(z)]
+    if finite.size < 3:
+        return stats.norm.sf(z)
+    delta = float(np.median(finite))
+    mad = float(np.median(np.abs(finite - delta)))
+    sigma = 1.4826 * mad
+    if not np.isfinite(sigma) or sigma <= 0:
+        return stats.norm.sf(z)
+    return stats.norm.sf((z - delta) / sigma)
+
+
+def _direction_columns(scores: np.ndarray, gene_names: Sequence[str],
+                       is_ko: np.ndarray):
+    """Predicted direction and signed score, as in scTenifoldKnk >= 2.0.
+
+    The knocked-out genes are ``"down"`` by construction with a missing
+    score; the others are ``"up"``/``"down"`` by the sign of their score.
+    """
+    scores = np.asarray(scores, dtype=float)
+    if scores.size != len(gene_names):
+        raise ValueError("'direction' must have one score per gene")
+    score = scores.copy()
+    score[is_ko] = np.nan
+    direction = np.where(is_ko | (score < 0), "down",
+                         np.where(score > 0, "up", None)).astype(object)
+    return direction, score
+
+
+def _dr_statistics(
+    d_metric: np.ndarray,
+    gene_names: Sequence[str],
+    is_ko: np.ndarray,
+    noise_level: float = 0.0,
+    empirical_null: bool = False,
+    direction: Optional[Sequence[float]] = None,
+) -> pd.DataFrame:
+    """Box-Cox / Z-score / chi-square statistics of per-gene distances.
+
+    Shared by the manifold-alignment (``differential_regulation``) and the
+    heat-kernel (``differential_regulation_from_distances``) routes.
+    """
+    d_metric = np.asarray(d_metric, dtype=float)
+    gene_names = list(gene_names)
+    n = d_metric.size
+    if len(gene_names) != n:
+        raise ValueError(
+            f"Got {len(gene_names)} gene names for {n} distances"
+        )
+    is_ko = np.asarray(is_ko, dtype=bool)
+    if is_ko.size != n:
+        raise ValueError("'is_ko' must have one entry per gene")
+    if is_ko.all():
+        raise ValueError(
+            "At least one gene that was not knocked out is required to "
+            "compute the expectation"
+        )
+
+    # Box-Cox transformation and Z-scores (sample sd, as R's scale())
+    nD = _boxcox_transform(d_metric)
+    sd = float(np.std(nD, ddof=1)) if nD.size > 1 else 0.0
+    Z = (nD - nD.mean()) / sd if sd > 0 else np.zeros_like(nD)
+
+    # The knocked-out genes are perturbed by construction; their large
+    # distances would inflate the expectation and hide the other genes
+    E = float(np.mean(d_metric[~is_ko] ** 2))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        FC = d_metric ** 2 / E
+
+    if empirical_null:
+        p_values = _empirical_null_pvalues(Z)
+    else:
+        p_values = stats.chi2.sf(FC, df=1)
+
+    # Distances at the level of floating-point noise mean the gene did not
+    # move between conditions; ranking them against each other would flag noise
+    p_values = np.asarray(p_values, dtype=float).copy()
+    is_noise = d_metric <= noise_level
+    p_values[is_noise] = 1.0
+    if is_noise.all():
+        warnings.warn(
+            "No gene differs between the two conditions beyond numerical "
+            "noise; all p-values were set to 1"
+        )
+    p_adjusted = cal_fdr(p_values)
+
+    out = pd.DataFrame({
+        "Gene": gene_names,
+        "Distance": d_metric,
+        "boxcox_transformed_distance": nD,
+        "Z": Z,
+        "FC": FC,
+        "p-value": p_values,
+        "adjusted_p-value": p_adjusted,
+    })
+
+    if direction is not None:
+        if isinstance(direction, pd.Series):
+            direction = direction.reindex(gene_names).to_numpy(dtype=float)
+        direction = np.asarray(direction, dtype=float)
+        if direction.size != n:
+            raise ValueError(
+                f"'direction' must have {n} scores, got {direction.size}"
+            )
+        dir_col, score_col = _direction_columns(direction, gene_names, is_ko)
+        out["direction"] = dir_col
+        out["directionScore"] = score_col
+
+    out = out.sort_values("p-value", ascending=True).reset_index(drop=True)
+    n_sig = int((out["adjusted_p-value"] < 0.05).sum())
+    print(f"  Differential regulation: {n_sig}/{n} significant genes (FDR < 0.05)")
+    return out
+
+
 def differential_regulation(
     ma_df: pd.DataFrame,
     n_ko_genes: int = 1,
     ko_genes: Optional[List[str]] = None,
+    noise_level: Optional[float] = None,
+    empirical_null: bool = False,
+    direction: Optional[Sequence[float]] = None,
 ) -> pd.DataFrame:
     """Compute differential regulation scores from manifold alignment.
 
@@ -440,16 +670,27 @@ def differential_regulation(
     ma_df : pd.DataFrame
         Output of :func:`manifold_alignment`.
     n_ko_genes : int
-        Number of knocked-out genes (fallback rank-based exclusion).
+        Number of knocked-out genes (fallback rank-based exclusion when
+        ``ko_genes`` is not given).
     ko_genes : list of str or None
         Names of knocked-out genes.  When provided, these genes are
         excluded from the FC baseline by identity (not rank).
+    noise_level : float or None
+        Distances at or below this value are treated as floating-point noise
+        and get a p-value of 1.  Default: ``sqrt(eps) * max(|coordinates|)``,
+        as in scTenifoldKnk >= 1.1.4.
+    empirical_null : bool
+        Use the robust empirical null instead of the theoretical chi-square
+        null (approximation of ``locfdr``).
+    direction : sequence of float or None
+        Signed direction scores (one per gene).  When given, ``direction``
+        and ``directionScore`` columns are appended.
 
     Returns
     -------
     pd.DataFrame
         Columns: Gene, Distance, boxcox_transformed_distance, Z, FC,
-        p-value, adjusted_p-value.  Sorted by p-value ascending.
+        p-value, adjusted_p-value (and direction, directionScore).
     """
     all_names = ma_df.index.to_list()
     gene_names = [g[2:] for g in all_names if g.startswith("X_")]
@@ -458,61 +699,123 @@ def differential_regulation(
     if n * 2 != len(all_names):
         raise ValueError("Gene count mismatch in manifold alignment result")
 
+    values = ma_df.values
     d_metrics = np.array([
-        np.linalg.norm(ma_df.iloc[i, :].values - ma_df.iloc[i + n, :].values)
+        np.linalg.norm(values[i, :] - values[i + n, :])
         for i in range(n)
     ])
 
-    t_d = d_metrics.astype(float).copy()
-    pos = d_metrics > 0
-    try:
-        if pos.any():
-            t, maxlog = stats.boxcox(d_metrics[pos])
-            t_d[pos] = -1 / np.array(t) if maxlog < 0 else np.array(t)
-    except Exception:
-        pass
-
-    std_ = t_d.std()
-    z = np.zeros_like(t_d) if std_ == 0 else (t_d - t_d.mean()) / std_
+    if noise_level is None:
+        noise_level = (float(np.sqrt(np.finfo(float).eps) * np.max(np.abs(values)))
+                       if values.size else 0.0)
 
     if ko_genes is not None:
         ko_set = set(ko_genes)
-        non_ko_mask = np.array([g not in ko_set for g in gene_names])
+        is_ko = np.array([g in ko_set for g in gene_names])
     else:
         sorted_idx = np.argsort(d_metrics)[::-1]
-        non_ko_mask = np.ones(n, dtype=bool)
-        non_ko_mask[sorted_idx[:n_ko_genes]] = False
+        is_ko = np.zeros(n, dtype=bool)
+        is_ko[sorted_idx[:n_ko_genes]] = True
 
-    non_ko_d = d_metrics[non_ko_mask]
-    expected = np.mean(non_ko_d ** 2) if len(non_ko_d) > 0 else 1.0
-    FC = d_metrics ** 2 / expected if expected > 0 else np.zeros_like(d_metrics)
+    return _dr_statistics(
+        d_metrics, gene_names, is_ko,
+        noise_level=noise_level,
+        empirical_null=empirical_null,
+        direction=direction,
+    )
 
-    p_vals = stats.chi2.sf(FC, df=1)
-    p_adj = cal_fdr(p_vals)
 
-    result = pd.DataFrame({
-        "Gene": gene_names,
-        "Distance": d_metrics,
-        "boxcox_transformed_distance": t_d,
-        "Z": z,
-        "FC": FC,
-        "p-value": p_vals,
-        "adjusted_p-value": p_adj,
-    })
-    return result.sort_values("p-value", ascending=True)
+def differential_regulation_from_distances(
+    d_metric: Union[np.ndarray, pd.Series],
+    gene_names: Optional[Sequence[str]] = None,
+    ko_genes: Optional[List[str]] = None,
+    noise_level: float = 0.0,
+    empirical_null: bool = False,
+    direction: Optional[Sequence[float]] = None,
+) -> pd.DataFrame:
+    """Differential regulation statistics from a distance vector.
+
+    Used by the heat-kernel manifold alignment route
+    (``scTenifoldKnk(ma_method = "heat")``), where the perturbation distance
+    of every gene is read directly from the heat kernel.
+
+    Parameters
+    ----------
+    d_metric : array-like
+        One non-negative perturbation distance per gene.
+    gene_names : sequence of str, optional
+        Gene names, in the same order as ``d_metric``.  A
+        :class:`pandas.Series` supplies them through its index when omitted.
+    ko_genes : list of str, optional
+        Knocked-out genes, excluded from the FC expectation.
+    noise_level : float
+        Distances at or below this value get a p-value of 1.  Default: 0.
+    empirical_null : bool
+        Use the robust empirical null instead of the chi-square null.
+    direction : sequence of float or None
+        Signed direction scores (one per gene).
+
+    Returns
+    -------
+    pd.DataFrame
+        Same columns as :func:`differential_regulation`.
+    """
+    if isinstance(d_metric, pd.Series):
+        if gene_names is None:
+            gene_names = list(d_metric.index)
+        d_metric = d_metric.to_numpy()
+    d_metric = np.asarray(d_metric, dtype=float)
+    if gene_names is None:
+        gene_names = [str(i) for i in range(d_metric.size)]
+    if len(gene_names) != d_metric.size:
+        raise ValueError("'gene_names' must have one entry per distance")
+
+    if ko_genes is None:
+        is_ko = np.zeros(d_metric.size, dtype=bool)
+    else:
+        ko_set = set(ko_genes)
+        is_ko = np.array([g in ko_set for g in gene_names])
+
+    return _dr_statistics(
+        d_metric, gene_names, is_ko,
+        noise_level=noise_level,
+        empirical_null=empirical_null,
+        direction=direction,
+    )
 
 
 # ─── High-level API ──────────────────────────────────────────────────────────
 
+def _ma_distance_vector(ma_df: pd.DataFrame) -> pd.Series:
+    """Euclidean distance between the WT and KO embeddings of each gene."""
+    all_names = ma_df.index.to_list()
+    gene_names = [g[2:] for g in all_names if g.startswith("X_")]
+    n = len(gene_names)
+    if n * 2 != len(all_names):
+        raise ValueError("Gene count mismatch in manifold alignment result")
+    values = ma_df.values
+    d = np.array([
+        np.linalg.norm(values[i, :] - values[i + n, :]) for i in range(n)
+    ])
+    return pd.Series(d, index=gene_names)
+
+
 class scTenifoldKnkCUDA:
     """Single-sample virtual-knockout workflow (CUDA-accelerated).
+
+    Implements the scTenifoldKnk 2.0 workflow.  In single-knockout mode
+    :meth:`run` returns a differential regulation table; in
+    transcriptome-wide mode (:meth:`run_transcriptome_wide`) every gene (or a
+    subset) is perturbed in turn and a perturbation-distance matrix is
+    returned, read from one heat kernel by default.
 
     Parameters
     ----------
     data : pd.DataFrame
-        genes × cells expression matrix.
-    ko_genes : str or list of str
-        Gene name(s) to knock out.
+        genes x cells expression matrix (raw counts are expected; see ``cpm``).
+    ko_genes : str or list of str or None
+        Gene name(s) to knock out together in one experiment.  Required for
+        :meth:`run`; optional in transcriptome-wide mode (None = every gene).
     n_nets : int
         Number of bootstrap PC networks.
     n_samp_cells : int or None
@@ -525,110 +828,329 @@ class scTenifoldKnkCUDA:
         Direction pruning strength (0 = off).
     ma_dim : int
         Manifold alignment dimension.
+    ma_method : {"manifold", "heat", None}
+        How WT and KO networks are compared.  None (default) selects
+        ``"heat"`` in transcriptome-wide mode and ``"manifold"`` otherwise,
+        as in scTenifoldKnk 2.0.
+    ma_heat_t : float
+        Diffusion time of the heat kernel (``ma_method="heat"``).
+    direction : bool
+        Predict the direction (up/down) of each gene's response
+        (scTenifoldKnk >= 2.0).  Default: True.
+    direction_t : float
+        Diffusion time of the correlation heat kernel used for the direction.
+    regress_lib_size : bool
+        Regress log library size out of log1p(CPM) expression before the
+        correlation kernel used for the direction.
+    empirical_null : bool
+        Use the robust empirical null for p-values instead of the chi-square
+        null (approximation of scTenifoldKnk's ``dr_empiricalNull``).
+    cpm : bool
+        Apply CPM normalization after QC, as in the R pipeline.  Set False
+        when the input is already normalized (the pre-0.4 behaviour).
+    transcriptome_wide : bool
+        Perturb every gene (or ``ko_genes``) separately instead of one
+        experiment.  Used by :meth:`run` to dispatch.
     random_state : int
         Seed for reproducibility.
+    qc_kws : dict, optional
+        Keyword arguments forwarded to :func:`run_qc`.
     """
 
     def __init__(
         self,
         data: pd.DataFrame,
-        ko_genes: List[str],
+        ko_genes: Optional[Union[str, List[str]]] = None,
         n_nets: int = 10,
         n_samp_cells: Optional[int] = 500,
         n_comp: int = N_COMP,
         q: float = Q_THRESH,
         strict_lambda: float = STRICT_LAMBDA,
         ma_dim: int = MA_DIM,
+        ma_method: Optional[str] = None,
+        ma_heat_t: float = 10.0,
+        direction: bool = True,
+        direction_t: float = 5.0,
+        regress_lib_size: bool = False,
+        empirical_null: bool = False,
+        cpm: bool = True,
+        transcriptome_wide: bool = False,
         random_state: int = DEFAULT_RANDOM_SEED,
         qc_kws: Optional[dict] = None,
     ):
         self.data = data
-        self.ko_genes = ko_genes if isinstance(ko_genes, list) else [ko_genes]
+        if ko_genes is None:
+            self.ko_genes: List[str] = []
+        elif isinstance(ko_genes, str):
+            self.ko_genes = [ko_genes]
+        else:
+            self.ko_genes = list(ko_genes)
         self.n_nets = n_nets
         self.n_samp_cells = n_samp_cells
         self.n_comp = n_comp
         self.q = q
         self.strict_lambda = strict_lambda
         self.ma_dim = ma_dim
+        if ma_method not in (None, "manifold", "heat"):
+            raise ValueError("'ma_method' must be 'manifold', 'heat' or None")
+        self.ma_method = ma_method
+        self.ma_heat_t = ma_heat_t
+        self.direction = direction
+        self.direction_t = direction_t
+        self.regress_lib_size = regress_lib_size
+        self.empirical_null = empirical_null
+        self.cpm = cpm
+        self.transcriptome_wide = transcriptome_wide
         self.random_state = random_state
         self.qc_kws = qc_kws or {}
 
         # Intermediate results
-        self.qc_data: Optional[pd.DataFrame] = None
+        self.qc_counts: Optional[pd.DataFrame] = None
+        self.cpm_data: Optional[pd.DataFrame] = None
         self.networks: Optional[List[np.ndarray]] = None
         self.wt_tensor: Optional[pd.DataFrame] = None
         self.ko_tensor: Optional[pd.DataFrame] = None
         self.ma_result: Optional[pd.DataFrame] = None
         self.d_reg: Optional[pd.DataFrame] = None
+        self.tw_result: Optional[TranscriptomeWideResult] = None
 
-    def run(self) -> pd.DataFrame:
-        """Execute the full pipeline and return differential regulation table."""
-        t_total = time.perf_counter()
+    # -- pipeline stages ----------------------------------------------------
+    def _resolve_ma_method(self) -> str:
+        if self.ma_method is not None:
+            return self.ma_method
+        return "heat" if self.transcriptome_wide else "manifold"
+
+    def prepare(self) -> "scTenifoldKnkCUDA":
+        """Run QC, CPM normalization, network construction and WT tensor.
+
+        Results are cached; calling :meth:`run` afterwards does not rebuild
+        the network.  Returns ``self``.
+        """
+        if self.wt_tensor is not None:
+            return self
+
+        total = time.perf_counter()
 
         # 1. QC
         _tlog("Step 1/6: Quality Control")
         t0 = time.perf_counter()
-        self.qc_data = run_qc(self.data, **self.qc_kws)
-        _tlog(f"  → {self.qc_data.shape[0]} genes × {self.qc_data.shape[1]} cells "
-              f"({time.perf_counter()-t0:.1f}s)")
+        self.qc_counts = run_qc(self.data, **self.qc_kws)
+        _tlog(f"  -> {self.qc_counts.shape[0]} genes x "
+              f"{self.qc_counts.shape[1]} cells ({time.perf_counter()-t0:.1f}s)")
 
-        # Verify KO genes survived QC
-        missing = [g for g in self.ko_genes if g not in self.qc_data.index]
-        if missing:
-            raise ValueError(f"KO genes not found after QC: {missing}")
+        if self.ko_genes:
+            missing = [g for g in self.ko_genes if g not in self.qc_counts.index]
+            if missing:
+                raise ValueError(f"KO genes not found after QC: {missing}")
 
-        # 2. PC networks
-        _tlog("Step 2/6: PC Network Construction (CUDA)")
+        # 2. CPM normalization (scTenifoldNet::cpmNormalization)
+        if self.cpm:
+            _tlog("Step 2/6: CPM normalization")
+            self.cpm_data = cpm_normalize(self.qc_counts)
+        else:
+            self.cpm_data = self.qc_counts.copy()
+
+        # 3. PC networks
+        _tlog("Step 3/6: PC Network Construction (CUDA)")
         t0 = time.perf_counter()
         self.networks = build_pc_networks(
-            self.qc_data,
+            self.cpm_data,
             n_nets=self.n_nets,
             n_samp_cells=self.n_samp_cells,
             n_comp=self.n_comp,
             q=self.q,
             random_state=self.random_state,
         )
-        _tlog(f"  → {len(self.networks)} networks ({time.perf_counter()-t0:.1f}s)")
+        _tlog(f"  -> {len(self.networks)} networks "
+              f"({time.perf_counter()-t0:.1f}s)")
 
-        # 3. Tensor decomposition
-        _tlog("Step 3/6: Tensor Decomposition")
+        # 4. Tensor decomposition (bootstrap mean, see module docstring)
+        _tlog("Step 4/6: Tensor Decomposition")
         t0 = time.perf_counter()
-        self.wt_tensor = tensor_decompose_mean(
-            self.networks, self.qc_data.index.to_numpy()
-        )
+        wt = tensor_decompose_mean(self.networks, self.qc_counts.index.to_numpy())
         del self.networks
-        _tlog(f"  → WT tensor {self.wt_tensor.shape} ({time.perf_counter()-t0:.1f}s)")
-
-        # Apply strict_direction, zero diagonal
-        wt_arr = strict_direction(self.wt_tensor.values, self.strict_lambda).T.copy()
+        self.networks = None
+        # Enforce directionality, drop the diagonal and transpose so that rows
+        # are regulators (outgoing edges), as in scTenifoldKnk
+        wt_arr = strict_direction(wt.values, self.strict_lambda).T.copy()
         np.fill_diagonal(wt_arr, 0)
         self.wt_tensor = pd.DataFrame(
-            wt_arr, index=self.wt_tensor.index, columns=self.wt_tensor.columns
+            wt_arr, index=wt.index, columns=wt.columns
+        )
+        _tlog(f"  -> WT tensor {self.wt_tensor.shape} "
+              f"({time.perf_counter()-t0:.1f}s)")
+        _tlog(f"Network prepared in {time.perf_counter()-total:.1f}s")
+        return self
+
+    def _direction_scores(self, ko_sets: List[List[str]]) -> Optional[pd.DataFrame]:
+        if not self.direction:
+            return None
+        from .heat import knockout_direction
+
+        _tlog(f"Direction kernel (t={self.direction_t}) for {len(ko_sets)} knockout(s)")
+        return knockout_direction(
+            self.qc_counts,
+            gKO=ko_sets,
+            genes=list(self.wt_tensor.index),
+            t=self.direction_t,
+            regress_lib_size=self.regress_lib_size,
         )
 
-        # 4. Knockout
-        _tlog(f"Step 4/6: Virtual Knockout of {self.ko_genes}")
-        t0 = time.perf_counter()
+    # -- single / multi-gene knockout --------------------------------------
+    def run(self) -> Union[pd.DataFrame, TranscriptomeWideResult]:
+        """Execute the pipeline.
+
+        Returns a differential regulation table in single/multi-gene mode and
+        a :class:`TranscriptomeWideResult` in transcriptome-wide mode.
+        """
+        if self.transcriptome_wide:
+            return self.run_transcriptome_wide()
+        if not self.ko_genes:
+            raise ValueError(
+                "At least one gene symbol must be provided in 'ko_genes' "
+                "to perform the knockout"
+            )
+
+        total = time.perf_counter()
+        self.prepare()
+        method = self._resolve_ma_method()
+        ko_sets = [list(self.ko_genes)]
+
+        # 5. Virtual knockout: zero the outgoing edges of the KO gene(s)
+        _tlog(f"Step 5/6: Virtual knockout of {self.ko_genes}")
         self.ko_tensor = virtual_knockout(self.wt_tensor, self.ko_genes)
-        _tlog(f"  → KO tensor {self.ko_tensor.shape} ({time.perf_counter()-t0:.1f}s)")
 
-        # 5. Manifold alignment
-        _tlog("Step 5/6: Manifold Alignment (GPU)")
-        t0 = time.perf_counter()
-        self.ma_result = manifold_alignment(
-            self.wt_tensor, self.ko_tensor, d=self.ma_dim
-        )
-        _tlog(f"  → {self.ma_result.shape} ({time.perf_counter()-t0:.1f}s)")
+        direction = None
+        if self.direction:
+            direction = self._direction_scores(ko_sets).iloc[0].reindex(
+                self.wt_tensor.index
+            )
 
-        # 6. Differential regulation
-        _tlog("Step 6/6: Differential Regulation")
-        t0 = time.perf_counter()
-        self.d_reg = differential_regulation(
-            self.ma_result,
-            n_ko_genes=len(self.ko_genes),
-            ko_genes=self.ko_genes,
-        )
-        _tlog(f"  → {self.d_reg.shape[0]} genes tested ({time.perf_counter()-t0:.1f}s)")
+        # 6. Manifold alignment
+        if method == "heat":
+            from .heat import hk_manifold_alignment
 
-        _tlog(f"Total: {time.perf_counter()-t_total:.1f}s")
+            _tlog(f"Step 6/6: Heat manifold alignment (t={self.ma_heat_t})")
+            distances = hk_manifold_alignment(
+                self.wt_tensor, self.qc_counts, gKO=ko_sets,
+                t=self.ma_heat_t,
+            ).iloc[0]
+            noise_level = float(
+                np.sqrt(np.finfo(float).eps) * np.max(np.abs(distances.to_numpy()))
+            )
+            self.d_reg = differential_regulation_from_distances(
+                distances,
+                gene_names=list(self.wt_tensor.index),
+                ko_genes=self.ko_genes,
+                noise_level=noise_level,
+                empirical_null=self.empirical_null,
+                direction=direction,
+            )
+        else:
+            _tlog("Step 6/6: Manifold Alignment (GPU)")
+            self.ma_result = manifold_alignment(
+                self.wt_tensor, self.ko_tensor, d=self.ma_dim
+            )
+            self.d_reg = differential_regulation(
+                self.ma_result,
+                ko_genes=self.ko_genes,
+                empirical_null=self.empirical_null,
+                direction=direction,
+            )
+
+        _tlog(f"Total: {time.perf_counter()-total:.1f}s")
         return self.d_reg
+
+    # -- transcriptome-wide perturbation -----------------------------------
+    def run_transcriptome_wide(
+        self,
+        target_genes: Optional[Sequence[str]] = None,
+    ) -> TranscriptomeWideResult:
+        """Perturb each target gene in turn and return all distances at once.
+
+        With ``ma_method="heat"`` (default in this mode) the heat kernel of the
+        WT network is computed once and every knockout is read from it, so the
+        cost does not grow with the number of knockouts.  With
+        ``ma_method="manifold"`` a full manifold alignment is run per gene.
+        """
+        total = time.perf_counter()
+        self.prepare()
+        method = self._resolve_ma_method()
+        genes = list(self.wt_tensor.index)
+        from .heat import hk_manifold_alignment
+        from .perturbation import TranscriptomeWideResult
+
+        if target_genes is None:
+            target = list(self.ko_genes) if self.ko_genes else genes
+        else:
+            target = [g for g in target_genes]
+            if isinstance(target_genes, str):
+                target = [target_genes]
+        missing = [g for g in target if g not in genes]
+        if missing:
+            raise ValueError(
+                f"The following genes are not present in the WT network: {missing}"
+            )
+
+        _tlog(f"Step 5/5: Perturbing {len(target)} gene(s) "
+              f"transcriptome-wide ({method} alignment)")
+
+        if method == "heat":
+            t0 = time.perf_counter()
+            distances = hk_manifold_alignment(
+                self.wt_tensor, self.qc_counts,
+                gKO=[[g] for g in target], t=self.ma_heat_t,
+            )
+            _tlog(f"  -> {distances.shape} perturbation distances "
+                  f"({time.perf_counter()-t0:.1f}s)")
+        else:
+            rows = {}
+            iterator = target
+            if _HAS_TQDM:
+                iterator = tqdm(target, desc="  Perturbing genes", unit="gene")
+            t0 = time.perf_counter()
+            for g in iterator:
+                ko = self.wt_tensor.copy()
+                ko.loc[g, :] = 0.0
+                ma = manifold_alignment(
+                    self.wt_tensor, ko, d=self.ma_dim, verbose=False
+                )
+                rows[g] = _ma_distance_vector(ma)
+            distances = pd.DataFrame(rows).T.reindex(columns=genes)
+            _tlog(f"  -> {distances.shape} perturbation distances "
+                  f"({time.perf_counter()-t0:.1f}s)")
+
+        directions = None
+        direction_scores = None
+        if self.direction:
+            t0 = time.perf_counter()
+            direction_scores = self._direction_scores([[g] for g in target])
+            directions = pd.DataFrame(
+                np.sign(direction_scores.to_numpy(dtype=float)),
+                index=target, columns=list(direction_scores.columns),
+            )
+            _tlog(f"  -> {directions.shape} perturbation directions "
+                  f"({time.perf_counter()-t0:.1f}s)")
+
+        self.tw_result = TranscriptomeWideResult(
+            wt_network=self.wt_tensor,
+            distances=distances,
+            directions=directions,
+            ko_genes=target,
+            metadata={
+                "ma_method": method,
+                "ma_heat_t": self.ma_heat_t,
+                "direction_t": self.direction_t,
+                "regress_lib_size": self.regress_lib_size,
+                "n_nets": self.n_nets,
+                "n_samp_cells": self.n_samp_cells,
+                "n_comp": self.n_comp,
+                "q": self.q,
+                "cpm": self.cpm,
+                "random_state": self.random_state,
+                # signed direction scores (perturbationDirections holds their sign)
+                "direction_scores": direction_scores,
+            },
+        )
+        _tlog(f"Total: {time.perf_counter()-total:.1f}s")
+        return self.tw_result
