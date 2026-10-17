@@ -1,0 +1,738 @@
+"""
+Heat-kernel manifold alignment and knockout direction (scTenifoldKnk 2.0).
+
+Reference
+---------
+Port of ``R/heatKernel.R`` from scTenifoldKnk 2.0.0 (Osorio et al.,
+Patterns, 2022): ``heatKernel()``, ``.logCPM()``, ``.regressLibSize()``,
+``.kernelEffect()``, ``hkManifoldAlignment()`` and ``knockoutDirection()``.
+
+The heat kernel of a gene-gene matrix ``X`` is
+
+    H = sum_k exp(t * (lambda_k / lambda_max - 1)) v_k v_k^T
+
+where ``X = sum_k lambda_k v_k v_k^T`` is the eigendecomposition of the
+symmetric part of ``X``. Row ``i`` of ``H`` describes how a change in gene
+``i`` diffuses over the whole network; larger ``t`` concentrates the kernel
+on the dominant network modules. The kernel is computed once and every
+knockout is read from its rows, which makes transcriptome-wide perturbation
+efficient.
+
+All internal numerical work is done in ``float64`` for parity with R; the
+eigendecomposition runs through ``torch.linalg.eigh`` on the module-level
+``DEVICE`` (CUDA when available, CPU otherwise; override with the
+``VIRT_KNOCK_DEVICE`` environment variable), with a ``numpy`` fallback.
+"""
+from __future__ import annotations
+
+import os
+import warnings
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import pandas as pd
+import torch
+
+__all__ = [
+    "DEVICE",
+    "heat_kernel",
+    "log_cpm",
+    "regress_lib_size",
+    "kernel_effect",
+    "hk_manifold_alignment",
+    "knockout_direction",
+]
+
+_Matrix = Union[np.ndarray, pd.DataFrame]
+_Stats = Dict[str, Any]
+
+
+def _select_device() -> torch.device:
+    """Pick the torch device, honouring the VIRT_KNOCK_DEVICE env override."""
+    override = os.environ.get("VIRT_KNOCK_DEVICE", "").strip()
+    if override:
+        try:
+            return torch.device(override)
+        except (RuntimeError, ValueError) as exc:  # pragma: no cover - misconfig
+            warnings.warn(
+                f"Ignoring invalid VIRT_KNOCK_DEVICE={override!r}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+#: Torch device used for the eigendecomposition (CUDA when available).
+DEVICE = _select_device()
+
+
+# ─── Small validation / conversion helpers ──────────────────────────────────
+
+def _validate_t(t: Any) -> float:
+    """Validate the diffusion time like R's ``heatKernel`` does."""
+    message = "'t' must be a single non-negative number"
+    if isinstance(t, (bool, np.bool_)) or isinstance(t, (str, bytes)):
+        raise ValueError(message)
+    if np.ndim(t) != 0:
+        raise ValueError(message)
+    try:
+        value = float(t)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not np.isfinite(value) or value < 0.0:
+        raise ValueError(message)
+    return value
+
+
+def _as_float_matrix(value: Any, name: str) -> np.ndarray:
+    """Convert ``value`` to a 2-D float64 numpy array (DataFrames included)."""
+    try:
+        if isinstance(value, pd.DataFrame):
+            array = value.to_numpy(dtype=np.float64)
+        else:
+            array = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"'{name}' must be a numeric matrix") from exc
+    if array.ndim != 2:
+        raise ValueError(f"'{name}' must be a 2-D matrix")
+    return array
+
+
+def _as_gene_list(value: Any, name: str = "'genes'") -> List[Any]:
+    """Normalise a gene name or a sequence of gene names to a list."""
+    if isinstance(value, (str, bytes)):
+        return [value]
+    if isinstance(value, (pd.Series, pd.Index)):
+        return list(value)
+    if isinstance(value, np.ndarray):
+        return value.tolist() if value.ndim > 0 else [value.item()]
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    raise TypeError(f"{name} must be a sequence of gene names")
+
+
+def _as_ko_sets(gKOs: Any) -> List[List[Any]]:
+    """Normalise ``gKO`` the way R's ``as.list()`` does.
+
+    A single gene name, or a flat sequence of gene names, means one knockout
+    per gene; a nested sequence means one multi-gene knockout per element.
+    """
+    if gKOs is None:
+        return []
+    if isinstance(gKOs, (str, bytes)):
+        return [[gKOs]]
+    if isinstance(gKOs, np.ndarray):
+        gKOs = gKOs.tolist() if gKOs.ndim > 0 else [gKOs.item()]
+    elif isinstance(gKOs, (pd.Series, pd.Index)):
+        gKOs = list(gKOs)
+    if not isinstance(gKOs, (list, tuple)):
+        raise TypeError(
+            "'gKO' must be a gene name, a sequence of gene names, or a list "
+            "of gene sets"
+        )
+    sets: List[List[Any]] = []
+    for item in gKOs:
+        if isinstance(item, (str, bytes)):
+            sets.append([item])
+        elif isinstance(item, np.ndarray):
+            values = item.tolist() if item.ndim > 0 else [item.item()]
+            sets.append(_check_gene_set(values))
+        elif isinstance(item, (list, tuple, pd.Series, pd.Index)):
+            sets.append(_check_gene_set(list(item)))
+        else:
+            raise TypeError(f"invalid knockout specification: {item!r}")
+    return sets
+
+
+def _check_gene_set(values: Sequence[Any]) -> List[Any]:
+    if len(values) == 0:
+        raise ValueError("a knockout gene set must not be empty")
+    return list(values)
+
+
+def _ko_names(ko_sets: Sequence[Sequence[Any]]) -> List[str]:
+    """Row names of a knockout matrix: genes joined with '+'."""
+    return ["+".join(str(gene) for gene in ko) for ko in ko_sets]
+
+
+def _unique(values: Sequence[Any]) -> List[Any]:
+    """Unique values preserving first-occurrence order (R's setdiff order)."""
+    return list(dict.fromkeys(values))
+
+
+def _is_symmetric(matrix: np.ndarray, tol_factor: float = 100.0) -> bool:
+    """R's ``isSymmetric`` check (relative tolerance)."""
+    scale = float(np.max(np.abs(matrix))) if matrix.size else 0.0
+    if scale == 0.0:
+        return True
+    asymmetry = float(np.max(np.abs(matrix - matrix.T)))
+    return asymmetry <= tol_factor * np.finfo(np.float64).eps * scale
+
+
+def _eigh_symmetric(matrix: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Eigenvalues/vectors of a symmetric float64 matrix (torch, numpy fallback).
+
+    ``torch.linalg.eigh`` is run on :data:`DEVICE`; if that is unavailable or
+    the device does not support float64, LAPACK through numpy is used instead.
+    Both return eigenvalues in ascending order.
+    """
+    matrix = np.ascontiguousarray(np.asarray(matrix, dtype=np.float64))
+    try:
+        tensor = torch.from_numpy(matrix).to(dtype=torch.float64, device=DEVICE)
+        values, vectors = torch.linalg.eigh(tensor)
+        return (
+            values.detach().cpu().numpy(),
+            vectors.detach().cpu().numpy(),
+        )
+    except (RuntimeError, NotImplementedError, AssertionError):
+        values, vectors = np.linalg.eigh(matrix)
+        return values, vectors
+
+
+def _get_stat(stats: _Stats, key: str) -> Any:
+    if not isinstance(stats, dict) or key not in stats:
+        raise ValueError(f"'stats' must be a dict with a {key!r} entry")
+    return stats[key]
+
+
+def _stats_genes(stats: _Stats) -> List[Any]:
+    """Gene names of a ``log_cpm`` stats dict (positional names as fallback)."""
+    genes = stats.get("genes") if isinstance(stats, dict) else None
+    if genes is not None:
+        return list(genes)
+    mu = np.asarray(stats["mu"]).reshape(-1)
+    return list(range(mu.shape[0]))
+
+
+def _matrix_and_gene_names(
+    value: _Matrix, default_genes: Optional[Sequence[Any]]
+) -> Tuple[np.ndarray, List[Any]]:
+    """Return a square matrix and its gene names (rows == columns)."""
+    if isinstance(value, pd.DataFrame):
+        if value.shape[0] != value.shape[1]:
+            raise ValueError("'H' must be a square matrix")
+        genes = list(value.index)
+        columns = list(value.columns)
+        if columns != genes:
+            if len(columns) == len(genes) and set(columns) == set(genes):
+                value = value.loc[genes, genes]
+            else:
+                raise ValueError("'H' must have identical row and column names")
+        return value.to_numpy(dtype=np.float64), genes
+    matrix = _as_float_matrix(value, "H")
+    if matrix.shape[0] != matrix.shape[1]:
+        raise ValueError("'H' must be a square matrix")
+    if default_genes is None:
+        genes = list(range(matrix.shape[0]))
+    else:
+        genes = list(default_genes)
+        if len(genes) != matrix.shape[0]:
+            raise ValueError(
+                f"'H' has {matrix.shape[0]} rows but {len(genes)} gene names "
+                "were supplied"
+            )
+    return matrix, genes
+
+
+# ─── 1. Heat kernel ─────────────────────────────────────────────────────────
+
+def heat_kernel(X: _Matrix, t: float = 10.0, symmetric: bool = True) -> np.ndarray:
+    """Spectral heat kernel of a gene-gene matrix.
+
+    Computes ``H = sum_k exp(t * (lambda_k / lambda_max - 1)) v_k v_k^T`` from
+    the eigendecomposition of ``X``, as in scTenifoldKnk's ``heatKernel``.
+
+    Parameters
+    ----------
+    X : array_like or pandas.DataFrame
+        Square gene-gene matrix (network or correlation matrix).
+    t : float, default 10.0
+        Non-negative diffusion time. ``t = 0`` returns the exact identity.
+    symmetric : bool, default True
+        If True, ``X`` is replaced by its symmetric part ``(X + X.T) / 2``
+        before the eigendecomposition (needed for directed networks such as
+        the scTenifoldKnk WT network). If False, ``X`` must already be
+        symmetric.
+
+    Returns
+    -------
+    numpy.ndarray
+        Square float64 heat kernel of the same dimension as ``X``.
+
+    Raises
+    ------
+    ValueError
+        If ``t`` is not a single non-negative number, ``X`` is not a square
+        numeric matrix, ``X`` is not symmetric when ``symmetric=False``, or
+        the largest eigenvalue of ``X`` is not positive.
+    """
+    t_value = _validate_t(t)
+    matrix = _as_float_matrix(X, "X")
+    if matrix.shape[0] != matrix.shape[1]:
+        raise ValueError("'X' must be a square matrix")
+    if matrix.shape[0] == 0:
+        raise ValueError("'X' must be a square matrix with at least one row")
+    if not np.all(np.isfinite(matrix)):
+        raise ValueError("'X' contains non-finite values")
+
+    if symmetric:
+        # R: X <- (X + t(X)) / 2
+        matrix = (matrix + matrix.T) / 2.0
+    elif not _is_symmetric(matrix):
+        raise ValueError("'X' is not symmetric; use 'symmetric = True'")
+
+    values, vectors = _eigh_symmetric(matrix)
+    lambda_max = float(values.max())
+    if not np.isfinite(lambda_max) or lambda_max <= 0.0:
+        raise ValueError("The largest eigenvalue of 'X' must be positive")
+    if t_value == 0.0:
+        # R: exp(0 * (lambda / lambda_max - 1)) == 1 for every eigenvalue
+        return np.eye(matrix.shape[0], dtype=np.float64)
+
+    # R: H <- E$vectors %*% (w * t(E$vectors))
+    # = V %*% diag(w) %*% t(V) = (V * w) %*% t(V) with w scaling the columns
+    weights = np.exp(t_value * (values / lambda_max - 1.0))
+    return (vectors * weights) @ vectors.T
+
+
+# ─── 2. log1p(CPM) statistics ──────────────────────────────────────────────
+
+def log_cpm(
+    counts: _Matrix, genes: Optional[Sequence[Any]] = None
+) -> Dict[str, Any]:
+    """Per-gene log1p(CPM) of selected genes and their mean/sd.
+
+    Port of R's ``.logCPM``. Library sizes are the column sums of the *full*
+    counts matrix.
+
+    Parameters
+    ----------
+    counts : pandas.DataFrame or array_like
+        Raw counts, genes x cells.
+    genes : sequence, optional
+        Genes to keep, in output order. Defaults to all genes of ``counts``.
+        When ``counts`` has no gene names these must be row indices.
+
+    Returns
+    -------
+    dict
+        ``{"L", "mu", "sd", "lib_size", "genes"}``:
+
+        - ``L``: float64 matrix (len(genes) x n_cells) of log1p(CPM),
+        - ``mu``: per-gene mean of ``L``,
+        - ``sd``: per-gene population standard deviation of ``L``
+          (divide by n, not n - 1); zero variance becomes NaN,
+        - ``lib_size``: column sums of the full counts matrix,
+        - ``genes``: the gene names in row order (extra, used for lookup).
+    """
+    all_genes = list(counts.index) if isinstance(counts, pd.DataFrame) else None
+    matrix = _as_float_matrix(counts, "counts")
+    if matrix.shape[0] == 0:
+        raise ValueError("'counts' must contain at least one gene")
+
+    if genes is None:
+        if all_genes is None:
+            raise ValueError(
+                "'genes' is required when 'counts' does not provide gene names"
+            )
+        gene_names = all_genes
+    else:
+        gene_names = _as_gene_list(genes)
+
+    if all_genes is not None:
+        position = {}
+        for index, name in enumerate(all_genes):
+            position.setdefault(name, index)
+        missing = [gene for gene in gene_names if gene not in position]
+        if missing:
+            raise ValueError(
+                "The following genes are not present in 'counts': "
+                + ", ".join(str(gene) for gene in missing)
+            )
+        subset = matrix[[position[gene] for gene in gene_names], :]
+    else:
+        try:
+            rows = np.asarray([int(gene) for gene in gene_names], dtype=int)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "'genes' must be row indices when 'counts' has no gene names"
+            ) from None
+        if rows.size and (rows.min() < 0 or rows.max() >= matrix.shape[0]):
+            raise ValueError("gene index out of range in 'genes'")
+        subset = matrix[rows, :]
+        gene_names = [int(gene) for gene in gene_names]
+
+    lib_size = matrix.sum(axis=0, dtype=np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        L = np.log1p((subset / lib_size[None, :]) * 1e6)
+    mu = L.mean(axis=1)
+    with np.errstate(invalid="ignore"):
+        sd = np.sqrt(((L - mu[:, None]) ** 2).mean(axis=1))
+    sd = np.where(sd == 0.0, np.nan, sd)
+
+    return {
+        "L": L,
+        "mu": mu,
+        "sd": sd,
+        "lib_size": lib_size,
+        "genes": list(gene_names),
+    }
+
+
+def regress_lib_size(stats: _Stats) -> np.ndarray:
+    """Residuals of log1p(CPM) after regressing out log library size.
+
+    Port of R's ``.regressLibSize``: for each gene, ``L - mu`` is regressed on
+    the centred log library size with an intercept (by OLS) and the residuals
+    are returned, removing the sequencing-depth axis from gene-gene
+    correlations.
+
+    Parameters
+    ----------
+    stats : dict
+        Output of :func:`log_cpm`.
+
+    Returns
+    -------
+    numpy.ndarray
+        Residual matrix with the shape of ``stats["L"]``.
+    """
+    L = np.asarray(_get_stat(stats, "L"), dtype=np.float64)
+    if L.ndim != 2:
+        raise ValueError("'stats[\"L\"]' must be a 2-D matrix")
+    mu = np.asarray(_get_stat(stats, "mu"), dtype=np.float64).reshape(-1)
+    lib_size = np.asarray(_get_stat(stats, "lib_size"), dtype=np.float64).reshape(-1)
+    if mu.shape[0] != L.shape[0]:
+        raise ValueError("'stats[\"mu\"]' does not match 'stats[\"L\"]'")
+    if lib_size.shape[0] != L.shape[1]:
+        raise ValueError("'stats[\"lib_size\"]' does not match 'stats[\"L\"]'")
+
+    # R: Lc <- S$L - S$mu
+    centred = L - mu[:, None]
+    if lib_size.size == 0:
+        return centred
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ll = np.log(lib_size)
+    ll = ll - ll.mean()
+    denominator = float(np.sum(ll * ll))
+    if not np.isfinite(denominator):
+        raise ValueError(
+            "cannot regress library size: 'lib_size' contains zeros or "
+            "non-finite values"
+        )
+    if denominator == 0.0:
+        # R: if (sum(ll^2) == 0) return(Lc)
+        return centred
+    # R: beta <- as.numeric(Lc %*% ll) / sum(ll^2); Lc - outer(beta, ll)
+    beta = (centred @ ll) / denominator
+    return centred - np.outer(beta, ll)
+
+
+# Module-level alias: knockout_direction() has a boolean parameter named
+# ``regress_lib_size`` that shadows this function inside its body.
+_regress_lib_size_impl = regress_lib_size
+
+
+# ─── 3. Kernel effect of a knockout ────────────────────────────────────────
+
+def kernel_effect(
+    H: _Matrix, stats: _Stats, gKOs: Any
+) -> np.ndarray:
+    """Signed expression change of every gene for each knockout.
+
+    Port of R's ``.kernelEffect``. For a knockout set ``ko``::
+
+        w[x] = -mean(x) / sd(x)          (NaN -> 0)
+        delta[g] = sum_x w[x] * H[x, g] * sd(g)     (NaN -> 0)
+
+    Parameters
+    ----------
+    H : array_like or pandas.DataFrame
+        Heat kernel (genes x genes), e.g. from :func:`heat_kernel`.
+    stats : dict
+        Output of :func:`log_cpm` (gene names are taken from ``stats["genes"]``
+        unless ``H`` is a DataFrame, whose index then defines them).
+    gKOs : list
+        One element per knockout; each element is a gene name or a sequence
+        of gene names.
+
+    Returns
+    -------
+    numpy.ndarray
+        Matrix (n_knockouts x n_genes) of signed changes.
+    """
+    mu_raw = np.asarray(_get_stat(stats, "mu"), dtype=np.float64).reshape(-1)
+    sd_raw = np.asarray(_get_stat(stats, "sd"), dtype=np.float64).reshape(-1)
+    if mu_raw.shape != sd_raw.shape:
+        raise ValueError("'stats[\"mu\"]' and 'stats[\"sd\"]' must have equal length")
+
+    stats_genes = _stats_genes(stats)
+    matrix, h_genes = _matrix_and_gene_names(H, stats_genes)
+
+    # Align stats to the gene order of H (R indexes by name).
+    if len(h_genes) == len(stats_genes) and list(h_genes) == list(stats_genes):
+        mu, sd = mu_raw, sd_raw
+    else:
+        if set(stats_genes) != set(h_genes):
+            missing = [gene for gene in h_genes if gene not in set(stats_genes)]
+            raise ValueError(
+                "The following genes are not present in 'stats': "
+                + ", ".join(str(gene) for gene in _unique(missing))
+            )
+        position = {gene: index for index, gene in enumerate(stats_genes)}
+        order = [position[gene] for gene in h_genes]
+        mu, sd = mu_raw[order], sd_raw[order]
+
+    ko_sets = _as_ko_sets(gKOs)
+    gene_position = {gene: index for index, gene in enumerate(h_genes)}
+    out = np.empty((len(ko_sets), matrix.shape[0]), dtype=np.float64)
+    for row, ko in enumerate(ko_sets):
+        missing = [gene for gene in ko if gene not in gene_position]
+        if missing:
+            raise ValueError(
+                "The following genes are not present in 'H': "
+                + ", ".join(str(gene) for gene in _unique(missing))
+            )
+        indices = np.asarray([gene_position[gene] for gene in ko], dtype=int)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            w = -mu[indices] / sd[indices]
+        w = np.where(np.isnan(w), 0.0, w)
+        effect = (w @ matrix[indices, :]) * sd
+        out[row] = np.where(np.isnan(effect), 0.0, effect)
+    return out
+
+
+# ─── 4. Heat-kernel manifold alignment ─────────────────────────────────────
+
+def hk_manifold_alignment(
+    wt_network: _Matrix,
+    counts: _Matrix,
+    gKO: Optional[Any] = None,
+    t: float = 10.0,
+    H: Optional[_Matrix] = None,
+    gene_names: Optional[Sequence[Any]] = None,
+) -> pd.DataFrame:
+    """Heat-kernel (hk) manifold alignment distances for knockouts.
+
+    Port of R's ``hkManifoldAlignment``. The heat kernel of the WT network is
+    computed once (``diag(WT) = 0`` first) and the knockout of each gene set is
+    read from its rows: removing gene ``x`` lowers it by its mean expression
+    and the change diffuses over the network::
+
+        delta[g] = -mean(x) / sd(x) * H[x, g] * sd(g)
+
+    The absolute value of the change plays the role of the manifold alignment
+    distance. For the knocked-out genes themselves the distance is set to their
+    mean log1p(CPM) expression (the amount they lose).
+
+    Parameters
+    ----------
+    wt_network : array_like or pandas.DataFrame
+        WT gene regulatory network, genes x genes, regulators as rows.
+    counts : pandas.DataFrame or array_like
+        Raw counts (genes x cells) of the WT cells; must contain the network
+        genes.
+    gKO : str, sequence or list of sequences, optional
+        Genes (or gene sets) to knock out. ``None`` knocks out every network
+        gene separately.
+    t : float, default 10.0
+        Diffusion time of the heat kernel (ignored when ``H`` is given).
+    H : array_like or pandas.DataFrame, optional
+        Pre-computed heat kernel of ``wt_network``, to reuse across calls.
+    gene_names : sequence, optional
+        Gene names of the network rows/columns. Required when ``wt_network``
+        is a plain array and ``counts`` is not a DataFrame with matching rows.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Distances (n_knockouts x n_genes), index named by the knocked-out
+        genes (joined with ``"+"``), columns named by the network genes.
+    """
+    # --- network genes -----------------------------------------------------
+    if isinstance(wt_network, pd.DataFrame):
+        frame = wt_network
+        if frame.shape[0] != frame.shape[1]:
+            raise ValueError("'wt_network' must be a square matrix")
+        names = list(frame.index)
+        if list(frame.columns) != names:
+            if len(frame.columns) == len(names) and set(frame.columns) == set(names):
+                frame = frame.loc[names, names]
+            else:
+                raise ValueError(
+                    "'wt_network' must have identical row and column names"
+                )
+        if gene_names is not None:
+            genes = _as_gene_list(gene_names, "'gene_names'")
+            if len(genes) != frame.shape[0]:
+                raise ValueError(
+                    "'gene_names' does not match the dimension of 'wt_network'"
+                )
+            if list(frame.index) != genes:
+                if set(frame.index) != set(genes):
+                    raise ValueError(
+                        "'gene_names' must match the names of 'wt_network'"
+                    )
+                frame = frame.loc[genes, genes]
+                names = list(frame.index)
+        genes = names
+        network = frame.to_numpy(dtype=np.float64)
+    else:
+        network = _as_float_matrix(wt_network, "wt_network")
+        if network.shape[0] != network.shape[1]:
+            raise ValueError("'wt_network' must be a square matrix")
+        if gene_names is not None:
+            genes = _as_gene_list(gene_names, "'gene_names'")
+        elif isinstance(counts, pd.DataFrame):
+            if len(counts.index) != network.shape[0]:
+                raise ValueError(
+                    "'gene_names' is required when 'wt_network' has no gene "
+                    "names and 'counts' has a different number of genes"
+                )
+            genes = list(counts.index)
+        else:
+            raise ValueError(
+                "'gene_names' is required when 'wt_network' has no gene names"
+            )
+        if len(genes) != network.shape[0]:
+            raise ValueError(
+                "'gene_names' does not match the dimension of 'wt_network'"
+            )
+
+    # --- knockouts ---------------------------------------------------------
+    ko_sets = [[gene] for gene in genes] if gKO is None else _as_ko_sets(gKO)
+    gene_position = {gene: index for index, gene in enumerate(genes)}
+    missing = [
+        gene for ko in ko_sets for gene in ko if gene not in gene_position
+    ]
+    if missing:
+        raise ValueError(
+            "The following genes are not present in the WT network: "
+            + ", ".join(str(gene) for gene in _unique(missing))
+        )
+
+    # --- heat kernel -------------------------------------------------------
+    if H is None:
+        # R: diag(WT) <- 0; H <- heatKernel(WT, t)
+        network_free = network.copy()
+        np.fill_diagonal(network_free, 0.0)
+        kernel = heat_kernel(network_free, t=t)
+    else:
+        kernel, kernel_genes = _matrix_and_gene_names(H, genes)
+        if list(kernel_genes) != list(genes):
+            if (
+                len(kernel_genes) == len(genes)
+                and set(kernel_genes) == set(genes)
+            ):
+                order = [list(kernel_genes).index(gene) for gene in genes]
+                kernel = kernel[np.ix_(order, order)]
+            else:
+                raise ValueError("'H' must be the heat kernel of 'wt_network'")
+
+    # --- distances ---------------------------------------------------------
+    stats = log_cpm(counts, genes)
+    distances = np.abs(kernel_effect(kernel, stats, ko_sets))
+    distances = np.where(np.isnan(distances), 0.0, distances)
+    # R: D[i, gKO[[i]]] <- S$mu[gKO[[i]]]
+    mu = np.asarray(stats["mu"], dtype=np.float64)
+    stats_position = {
+        gene: index for index, gene in enumerate(stats["genes"])
+    }
+    for row, ko in enumerate(ko_sets):
+        for gene in ko:
+            distances[row, gene_position[gene]] = mu[stats_position[gene]]
+
+    return pd.DataFrame(
+        distances, index=_ko_names(ko_sets), columns=list(genes)
+    )
+
+
+# ─── 5. Knockout direction ─────────────────────────────────────────────────
+
+def _pearson_correlation(expression: np.ndarray) -> np.ndarray:
+    """Gene-gene Pearson correlation matrix, NA (NaN) entries set to zero."""
+    matrix = np.asarray(expression, dtype=np.float64)
+    if matrix.ndim != 2:
+        raise ValueError("'expression' must be a 2-D matrix")
+    if matrix.shape[0] == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        correlation = np.corrcoef(matrix)
+    correlation = np.atleast_2d(correlation)
+    # R: R[is.na(R)] <- 0
+    return np.where(np.isnan(correlation), 0.0, correlation)
+
+
+def knockout_direction(
+    counts: _Matrix,
+    gKO: Any,
+    genes: Optional[Sequence[Any]] = None,
+    t: float = 5.0,
+    regress_lib_size: bool = False,
+) -> pd.DataFrame:
+    """Predicted direction of every gene after an in-silico knockout.
+
+    Port of R's ``knockoutDirection``: the heat kernel of the gene-gene Pearson
+    correlation matrix of log1p(CPM) expression is diffused from the
+    knocked-out gene(s),::
+
+        s[g] = -sum_x mean(x) / sd(x) * H[x, g] * sd(g)
+
+    Positive ``s[g]`` predicts gene ``g`` goes up, negative predicts it goes
+    down. With ``regress_lib_size=True`` log library size is regressed out of
+    each gene before the correlations, removing the sequencing-depth axis
+    (in single-cell data the depth axis often makes nearly all genes correlate
+    positively, so almost every gene is predicted down).
+
+    Parameters
+    ----------
+    counts : pandas.DataFrame or array_like
+        Raw counts (genes x cells) of the WT cells.
+    gKO : str, sequence or list of sequences
+        Genes (or gene sets) to knock out, as in :func:`hk_manifold_alignment`.
+    genes : sequence, optional
+        Genes to score. Defaults to all genes of ``counts``.
+    t : float, default 5.0
+        Diffusion time of the heat kernel.
+    regress_lib_size : bool, default False
+        Regress out log library size before computing the gene-gene
+        correlations.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Direction scores (n_knockouts x n_genes); positive = predicted up,
+        negative = predicted down. Index named by the knocked-out genes
+        (joined with ``"+"``), columns named by ``genes``.
+    """
+    if genes is None:
+        if isinstance(counts, pd.DataFrame):
+            genes = list(counts.index)
+        else:
+            raise ValueError(
+                "'genes' is required when 'counts' does not provide gene names"
+            )
+    else:
+        genes = _as_gene_list(genes)
+
+    ko_sets = _as_ko_sets(gKO)
+    gene_set = set(genes)
+    missing = [gene for ko in ko_sets for gene in ko if gene not in gene_set]
+    if missing:
+        raise ValueError(
+            "The following genes are not present in 'genes': "
+            + ", ".join(str(gene) for gene in _unique(missing))
+        )
+
+    stats = log_cpm(counts, genes)
+    if regress_lib_size:
+        expression = _regress_lib_size_impl(stats)
+    else:
+        expression = stats["L"]
+
+    correlation = _pearson_correlation(expression)
+    kernel = heat_kernel(correlation, t=t)
+    effect = kernel_effect(kernel, stats, ko_sets)
+    return pd.DataFrame(
+        effect, index=_ko_names(ko_sets), columns=list(genes)
+    )
