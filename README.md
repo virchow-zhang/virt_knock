@@ -7,10 +7,20 @@
 
 GPU-accelerated implementation of the **scTenifoldKnk** algorithm (Osorio et al., *Patterns*, 2022) for predicting gene function via single-cell gene regulatory network perturbation.
 
-> **v0.5.0 — full scTenifoldKnk 2.0 pipeline**: an **exact** port of `scTenifoldNet::pcNet` (1.4.3), the rank-`td_K` **CP tensor decomposition**, **predicted direction** of the response, **heat-kernel manifold alignment** that scores every knockout from one kernel, and **transcriptome-wide perturbation maps** against a reference signature.
-> GPU acceleration for PC network construction, CP-ALS, manifold alignment and the heat kernel. Scales to large scRNA-seq matrices on a single GPU (CPU fallback).
+> **v0.6.0 — GPU end-to-end**: exact `pcNet` and the direction correlation matrix now run on the GPU (float64), plus a faithful `locfdr` empirical null, prior-network support and the `checkMemory` estimate. Everything from 0.5 (exact PC networks, CP tensor decomposition, direction, heat-kernel alignment, perturbation maps) remains.
+> GPU acceleration for PC network construction, CP-ALS, manifold alignment, the heat kernel and the direction kernel. Scales to large scRNA-seq matrices on a single GPU (CPU fallback).
 
 ---
+
+## What is new in 0.6.0 (CPU bottlenecks removed, final parity gaps closed)
+
+- **Exact `pcNet` on the GPU.** The secular-equation solve, the `WᵀZ` coefficient product and the type-7 quantile filter now run in torch.float64 on CUDA (NumPy fallback, automatic fallback on any CUDA failure). At 7,627 genes × 500 cells this cuts one network from ~3.3 s (CPU, idle) to ~0.4 s; parity with the NumPy/R path is ~5e-15.
+- **Direction kernel on the GPU.** The gene-gene Pearson correlation matrix is computed with chunked torch.float64 on CUDA, removing the last CPU-bound stage of the transcriptome-wide workflow (see the V100 section for measured numbers).
+- **Faithful `locfdr` empirical null.** `empirical.py` ports `locfdr` 1.1-8's `locmle` and the `mlest` two-stage routine used by `scTenifoldKnk(dr_empiricalNull = TRUE)`; Python-vs-R differences are delta 6.7e-16, sigma 3.3e-16, p 2.8e-16. `--empirical-null` now uses it (`empirical_null="robust"` keeps the old median/MAD version).
+- **Prior gene regulatory networks** (`--prior-network` file with regulators/targets): prior edges keep their weight through the quantile filter, duplicates are weighted by multiplicity, unknown genes are ignored — matching `pcNet(priorNetwork=...)` 1.4.3. Works with both PC solvers and the batch script.
+- **Memory estimate** (`check_memory`, `--no-memory-check`): port of `scTenifoldNet::checkMemory`'s calibrated model; the pipeline warns after QC when the estimated tensor memory exceeds the available host memory.
+- CP tensor decomposition still uses random initialization **as R does**; it is deterministic given `--seed` but cannot be bit-identical to an R run (inherent to CP-ALS).
+- **Benchmark script** for CPU/GPU: `benchmark/bench_v100.py`.
 
 ## What is new in 0.5.0 (exact upstream pipeline)
 
@@ -35,7 +45,7 @@ GPU-accelerated implementation of the **scTenifoldKnk** algorithm (Osorio et al.
 - **Box-Cox statistics now follow `MASS::boxcox`** (geometric-mean scaling, Taylor series near λ = 0, same 1000-point grid), so Z-scores match the R package.
 - **Floating-point noise rule** (scTenifoldKnk ≥ 1.1.4): distances at the level of floating-point noise get p = 1 instead of being ranked as hits.
 - **Knocked-out genes are excluded** from the FC expectation by identity.
-- Optional **empirical null** (`--empirical-null`) as a robust approximation of `locfdr` (see *R parity* below).
+- Optional **empirical null** (`--empirical-null`); 0.6.0 replaces the 0.4 median/MAD approximation with a faithful `locfdr` MLE port.
 
 ---
 
@@ -55,38 +65,37 @@ The algorithm builds multiple gene regulatory networks from bootstrapped cell su
 
 ## Performance on a Tesla V100
 
-Measured with `benchmark/bench_v100.py` on a **Tesla V100-SXM2-16GB** (PyTorch 2.6.0+cu118, CUDA 11.8, Windows; synthetic 5-module counts, 20,000 cells, 10 bootstrap networks × 500 cells, q=0.95, n_comp=3, td_k=3). Full JSON/Markdown results: [`benchmark/results_v100.json`](benchmark/results_v100.json), [`benchmark/results_v100.md`](benchmark/results_v100.md).
+Measured with `benchmark/bench_v100.py` on a **Tesla V100-SXM2-16GB** (PyTorch 2.6.0+cu118, CUDA 11.8, Windows; synthetic 5-module counts, 20,000 cells, 10 bootstrap networks × 500 cells, q=0.9, n_comp=3, td_k=3). Full JSON/Markdown results: [`benchmark/results_v100.json`](benchmark/results_v100.json), [`benchmark/results_v100.md`](benchmark/results_v100.md).
 
 | genes | PC exact (10 nets) | PC randomized | CP | heat kernel | hk all KOs | direction kernel |
 |--:|--:|--:|--:|--:|--:|--:|
-| 1,000 | 2.4 s | 10.5 s | 42 ms | 33 ms | 0.55 s | 0.75 s |
-| 3,000 | 8.4 s | 30.2 s | 0.26 s | 0.45 s | 1.4 s | 2.8 s |
-| 5,000 | 16.4 s | 53.5 s | 0.77 s | 1.6 s | 2.4 s | 6.0 s |
-| 8,000 | 33.9 s | 1.6 min | 1.9 s | 5.5 s | 3.7 s | 14.2 s |
+| 1,000 | 2.3 s | 14.8 s | 116 ms | 31 ms | 0.71 s | 0.72 s |
+| 3,000 | 3.9 s | 42.4 s | 0.35 s | 0.23 s | 1.9 s | 2.3 s |
+| 5,000 | 4.6 s | 64.6 s | 0.85 s | 0.86 s | 2.7 s | 3.9 s |
+| 8,000 | 16.5 s | 2.8 min | 2.9 s | 2.8 s | 6.7 s | 9.6 s |
 
-(8,000-gene run without the end-to-end block: [`benchmark/results_v100_8000.md`](benchmark/results_v100_8000.md), [`benchmark/results_v100_8000.json`](benchmark/results_v100_8000.json).)
-
-- **Dense matmul core** (832 × 42,507 @ 42,507 × 7,901, float32): **13.9 TFLOPS**, 40 ms/op.
-- **The exact PC solver is faster than the old randomized one** (3.3× at 5,000 genes, 2.8× at 8,000) as well as faithful to R. Its remaining cost is mostly the CPU-side secular-equation solve and edge filtering (`pc_network_exact` currently keeps those in NumPy); moving them to the GPU is a planned optimisation.
-- **The direction kernel is the most CPU-bound stage** (NumPy gene-gene correlation; 14 s at 8,000 genes). Moving it and the secular solve to the GPU are the next optimisation targets.
-- **Heat-kernel route**: one `eigh` + one product gives the perturbation distances of *every* gene as a knockout — 2.4 s for all 5,000 knockouts at 5,000 genes.
-- **End to end** (1,000 genes, 10 networks): single knockout 2.8 s (manifold) / 3.3 s (heat); transcriptome-wide 100 knockouts 3.4 s (network construction included each run; reuse `prepare()` to avoid rebuilding).
+- **Dense matmul core** (832 × 42,507 @ 42,507 × 7,901, float32): **14.0 TFLOPS**, 40 ms/op.
+- **Exact PC solver now runs its secular solve, coefficient product and quantile filter on the GPU** (torch.float64); the remaining time is dominated by the host↔device transfer of the gene×gene matrix. Per-network cost dropped from ~3.3 s (0.5, CPU) to ~0.4 s (isolated) — the table was taken while the host CPU was heavily loaded by a cloud-sync process, so its 8,000-gene exact row (16.5 s) is conservative.
+- **The exact solver is ~14× faster than the old randomized approximation at 5,000 genes** (and far more faithful to R; on real data their networks correlate only 0.60).
+- **Direction kernel on the GPU**: the correlation matmul moved to CUDA (6.8× on the correlation stage; end-to-end direction 9–14 s → 6–10 s at 7,600–8,000 genes), and the heat-kernel reconstruction also runs on the GPU now.
+- **Heat-kernel route**: one `eigh` + one product gives the perturbation distances of *every* gene as a knockout — 2.7 s for all 5,000 knockouts at 5,000 genes.
+- **End to end** (1,000 genes, 10 networks): single knockout 3.6 s (manifold) / 4.2 s (heat); transcriptome-wide 100 knockouts 3.2 s (network construction included each run; reuse `prepare()` to avoid rebuilding).
 
 ### Real-data benchmark (mouse TAC scRNA-seq)
 
-`GSE120064` TAC raw UMI matrix (36,950 genes × 11,492 cells); after `run_qc` (library size, outlier, detection-rate filters) **7,627 genes × 10,741 cells** remain. The matrix was copied read-only into `_realdata/` for the run (the original file was not modified). Ten bootstrap networks of 500 cells, q=0.9, td_k=3:
+`GSE120064` TAC raw UMI matrix (36,950 genes × 11,492 cells); after `run_qc` (library size, outlier, detection-rate filters) **7,627 genes × 10,741 cells** remain. The matrix was copied read-only into `_realdata/` for the run (the original file was not modified). Ten bootstrap networks of 500 cells, q=0.9, td_k=3 (host CPU under load during this run):
 
 | stage | time |
 |:--|--:|
-| QC + CPM | 5.1 s |
-| PC exact (10 nets) | 33.2 s (3.3 s/net) |
-| PC randomized (10 nets) | 89.6 s (9.0 s/net) |
-| CP tensor (fit 0.31, 8 iterations) | 1.9 s |
-| heat kernel (7,627²) | 4.6 s |
-| heat-kernel manifold alignment, all 7,627 knockouts | 2.2 s |
-| direction kernel, all 7,627 knockouts | 9.1 s |
+| QC + CPM | 11.3 s |
+| PC exact (10 nets) | 7.5 s (0.75 s/net) |
+| PC randomized (10 nets) | 142 s (14.2 s/net) |
+| CP tensor (fit 0.31, 8 iterations) | 3.4 s |
+| heat kernel (7,627²) | 2.6 s |
+| heat-kernel manifold alignment, all 7,627 knockouts | 3.4 s |
+| direction kernel, all 7,627 knockouts | 6.5 s |
 
-**The exact and randomized PC networks correlate only 0.60 on this real matrix** (0.93 on synthetic data): the old randomized approximation can materially change the network, which is why exact `pcNet` is the default now. Results: [`benchmark/results_v100_real_cardio_hvg8000.md`](benchmark/results_v100_real_cardio_hvg8000.md) / [`.json`](benchmark/results_v100_real_cardio_hvg8000.json).
+**The exact and randomized PC networks correlate only 0.60 on this real matrix** (0.93 on synthetic data): the old randomized approximation can materially change the network, which is why exact `pcNet` is the default now. Results: [`benchmark/results_v100_real_cardio_optimized.md`](benchmark/results_v100_real_cardio_optimized.md) / [`.json`](benchmark/results_v100_real_cardio_optimized.json).
 
 > **Note on this dataset:** its median mitochondrial-read fraction is ~55%, so the default `max_mt_ratio=0.1` QC keeps only 305 of 11,492 cells. The benchmark disables that filter (`max_mt_ratio=None`) to keep 10,741 cells; when running this matrix through the CLI, pass `--max-mt-ratio -1` (or a higher threshold) to match the pre-0.5 cell counts.
 
@@ -145,6 +154,9 @@ virt_knock -i expression.tsv -g ETS1 --no-bootstrap -n 10
 
 # Multi-gene knockout (genes knocked out together)
 virt_knock -i expression.tsv -g ETS1,FOXP3 -n 10 -c 500
+
+# Keep edges from a prior regulatory network through the q filter
+virt_knock -i expression.tsv -g ETS1 --prior-network prior_edges.tsv
 
 # Transcriptome-wide: knock out every gene of the network, read from one heat kernel
 virt_knock -i expression.tsv --transcriptome-wide
@@ -288,7 +300,7 @@ scores = knockout_direction(qc_data, gKO=[["Ets1"]], t=5)
 
 ### QC and normalization
 
-`run_qc` follows `scTenifoldNet::scQC`: it filters cells by library size, outlier status (1.5 × IQR) and mitochondrial-read ratio (`max_mt_ratio`, default 0.1; genes starting with `MT-`), and genes by detection rate and mean/sum expression. `cpm_normalize` then divides each cell by its library size (×1e6), matching `scTenifoldNet::cpmNormalization`. The QC matrix (raw counts after QC) is retained for the direction kernel, as in the R package.
+`run_qc` follows `scTenifoldNet::scQC`: it filters cells by library size, outlier status (1.5 × IQR) and mitochondrial-read ratio (`max_mt_ratio`, default 0.1; genes starting with `MT-`), and genes by detection rate and mean/sum expression. `cpm_normalize` then divides each cell by its library size (×1e6), matching `scTenifoldNet::cpmNormalization`. The QC matrix (raw counts after QC) is retained for the direction kernel, as in the R package. After QC the pipeline runs `check_memory()` (the same calibrated estimate and warning as `scTenifoldNet::checkMemory`, based on the host's available memory); use `--no-memory-check` to skip it.
 
 ### PC network construction (exact, GPU-accelerated)
 
@@ -299,9 +311,11 @@ The default `pc_method="exact"` ports `scTenifoldNet::pcNet` 1.4.3. For each net
 3. **Secular equation** — for each gene, the top `n_comp` eigenpairs of the rank-one downdate `D − z zᵀ` are solved for all genes at once (origin/pole bracketing, quadratic step, bisection fallback), giving `W = Σᵢ uᵢ(uᵢᵀz)/μᵢ`.
 4. **Coefficients** — `A = Wᵀ Z` (genes × genes); then diagonal zeroing, optional symmetrization, max-abs scaling and the `q` quantile edge filter (0 < q < 1; q = 0 or 1 disables filtering, as in R).
 
-This is the exact per-gene PCR of the R package (max |difference| ≈ 2e-15 in `scripts/validate_vs_r.py`) and, because it uses only one small eigendecomposition plus one large matmul, it is GPU-friendly and often faster than the previous randomized approximation. `pc_method="randomized"` (`--pc-method randomized`) keeps the fast low-rank SVD route of 0.4:
+Steps 2–4 run in float64 on the GPU when CUDA is available (NumPy fallback), with the gene×gene matrix copied back once. This is the exact per-gene PCR of the R package (max |difference| ≈ 2e-15 in `scripts/validate_vs_r.py`); on real data the old randomized approximation produces a visibly different network (correlation 0.60). `pc_method="randomized"` (`--pc-method randomized`) keeps the low-rank SVD route of 0.4:
 
 - precompute `XΩ`, rank-1 update per gene, batched QR, batched back-projection.
+
+**Prior networks** (`prior_network=` / `--prior-network`) add a two-column regulators/targets table: a listed edge keeps its regression weight even when the q filter would remove it, an edge listed several times is weighted by its multiplicity, and unknown genes are ignored, exactly as `pcNet(priorNetwork=...)` 1.4.3 (validated to 2.3e-15).
 
 ### Tensor decomposition (CP, as scTenifoldKnk)
 
@@ -331,7 +345,7 @@ Knocking out gene *x* removes its mean log1p(CPM) expression, which diffuses ove
 Δ_g = −(mean(x) / sd(x)) · H[x, g] · sd(g)
 ```
 
-The perturbation distance of gene *g* is `|Δ_g|`; for the knocked-out genes themselves it is their mean log1p(CPM). All distances come from one eigendecomposition and one matrix product, so the cost does not grow with the number of knockouts. `t` is controlled by `ma_heat_t` (`--heat-t`, default 10).
+The perturbation distance of gene *g* is `|Δ_g|`; for the knocked-out genes themselves it is their mean log1p(CPM). All distances come from one eigendecomposition and one matrix product, so the cost does not grow with the number of knockouts. `t` is controlled by `ma_heat_t` (`--heat-t`, default 10). Both the eigendecomposition and the `V diag(w) Vᵀ` reconstruction run on the GPU (float64); the kernel is copied back once.
 
 ### Direction of the response
 
@@ -341,7 +355,7 @@ The perturbation distance of gene *g* is `|Δ_g|`; for the knocked-out genes the
 s_g = −Σ_x (mean(x) / sd(x)) · H[x, g] · sd(g)
 ```
 
-The sign of `s_g` is the predicted direction. In single-knockout mode the differential-regulation table reports `direction` (`"up"`/`"down"`; knocked-out genes are `"down"` by construction) and `directionScore` (signed score; NA for knocked-out genes). In transcriptome-wide mode `perturbationDirections` stores ±1/0.
+The gene-gene Pearson correlations are computed with chunked torch.float64 on the GPU when available (NumPy fallback), which removes the last CPU-bound stage of the transcriptome-wide workflow. The sign of `s_g` is the predicted direction. In single-knockout mode the differential-regulation table reports `direction` (`"up"`/`"down"`; knocked-out genes are `"down"` by construction) and `directionScore` (signed score; NA for knocked-out genes). In transcriptome-wide mode `perturbationDirections` stores ±1/0.
 
 In single-cell data, log1p(CPM) expression can still follow sequencing depth, which makes nearly all genes correlate positively and predicts almost every gene down. `--regress-lib-size` removes the depth axis by regressing log library size out of each gene before the correlations (off by default, as in the R package).
 
@@ -350,7 +364,7 @@ In single-cell data, log1p(CPM) expression can still follow sequencing depth, wh
 - **Distance** — Euclidean WT/KO embedding distance (manifold route) or `|Δ_g|` (heat route).
 - **Box-Cox / Z** — a faithful port of `MASS::boxcox(d ~ 1)`: geometric-mean-scaled response, the 1000-point λ grid, Taylor series near λ = 0, and the raw power transform of scTenifoldKnk. Z-scores standardise the transformed distances (sample sd, as R's `scale`).
 - **FC** — squared distance divided by the mean squared distance of the genes **not** knocked out (`gKO` genes do not inflate the expectation).
-- **p-value** — chi-square (df = 1) upper-tail p-value of FC. Distances at floating-point noise level (`sqrt(eps) × max` distance/coordinate) get p = 1, as in scTenifoldKnk ≥ 1.1.4. With `--empirical-null`, p-values use an empirical null `N(median(z), 1.4826·MAD(z))` instead (a robust approximation of `locfdr`).
+- **p-value** — chi-square (df = 1) upper-tail p-value of FC. Distances at floating-point noise level (`sqrt(eps) × max` distance/coordinate) get p = 1, as in scTenifoldKnk ≥ 1.1.4. With `--empirical-null`, p-values use a faithful port of `locfdr`'s empirical null (Efron's central MLE; the old median/MAD null is still available as `empirical_null="robust"`).
 - **FDR** — Benjamini–Hochberg adjustment.
 
 ## CLI Reference
@@ -367,7 +381,9 @@ In single-cell data, log1p(CPM) expression can still follow sequencing depth, wh
 | `--direction` / `--no-direction` | on | Predict the direction of the response |
 | `--direction-t` | `5` | Diffusion time of the direction kernel |
 | `--regress-lib-size` | `false` | Regress log library size out before the direction correlations |
-| `--empirical-null` | `false` | Robust empirical null p-values (approximation of `locfdr`) |
+| `--empirical-null` | `false` | locfdr empirical-null p-values (faithful MLE port; `robust` median/MAD also available) |
+| `--prior-network` | — | Two-column regulators/targets file whose edges survive the q filter |
+| `--no-memory-check` | `false` | Skip the peak-memory estimate/warning after QC |
 | `--no-cpm` | `false` | Skip CPM normalization (input already normalized) |
 | `--signature` | — | Transcriptome-wide only: gene/score table for `perturbation_map` (needs ≥3 target genes and directions on) |
 | `--enrich` | `false` | Run enrichment analysis (GSEA + ORA) after a single knockout |
@@ -442,10 +458,13 @@ The R implementations are validated by `scripts/validate_vs_r.py`, which `source
 | Function | max abs difference |
 |:--|--:|
 | `pcNet` (exact PC network, scTenifoldNet 1.4.3) | ~2e-15 |
+| `pcNet` with `priorNetwork` (1.4.3) | ~1e-15 |
+| GPU vs CPU exact `pcNet` | ~5e-15 |
 | `heatKernel` | ~1e-15 |
 | `hkManifoldAlignment` | ~3e-14 |
-| `knockoutDirection` | ~2e-14 |
+| `knockoutDirection` (CPU and GPU) | ~2e-14, GPU vs CPU ≤1e-10 |
 | `dRegulation` (distance, Box-Cox Z, FC, p-values, direction) | ≤ 1e-8 |
+| `locfdr` empirical null (delta, sigma, p) | ~7e-16 |
 | `perturbationMap` (similarity, rank, percentile) | ~5e-16 |
 
 `pytest tests -q` includes the same R parity checks (skipped when R is unavailable).
@@ -453,8 +472,7 @@ The R implementations are validated by `scripts/validate_vs_r.py`, which `source
 Remaining differences from the R package:
 
 - **Tensor decomposition**: CP has a random initialization *in R too* (rTensor `cpDecomposition`), so it is not bit-identical; the implementation here is deterministic given `--seed`, uses the same rank/iteration/tolerance/rounding settings, and is validated by exact low-rank recovery and against tensorly's independent CP implementation.
-- **Prior networks** (`nc_priorNetwork`) and `checkMemory` are not implemented; per-subsample zero-expression genes are handled as constant genes (same zero rows/columns as R's padding).
-- **Empirical null** is a robust median/MAD approximation of `locfdr::locfdr`, not a bit-exact port.
+- Per-subsample zero-expression genes are handled as constant genes (same zero rows/columns as R's padding).
 - The **PCA layout** of `perturbation_map` can differ from R by an overall sign of the axes (the singular-vector sign is arbitrary in both implementations).
 
 ## Recommendations

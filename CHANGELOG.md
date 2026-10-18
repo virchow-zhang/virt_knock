@@ -1,7 +1,46 @@
 # Changelog
 
 All notable changes to `virt_knock`. This project follows the scTenifoldKnk
-algorithm; version 0.5.0 completes the scTenifoldKnk 2.0 pipeline.
+algorithm; version 0.6.0 removes the remaining CPU bottlenecks and approximations.
+
+## 0.6.0 — GPU pcNet/direction, locfdr null, prior networks, memory check
+
+### Added
+
+- **Prior gene regulatory networks** (`prior_network`, `--prior-network`,
+  batch `--prior-network`): two-column regulators/targets tables whose edges
+  keep their regression weight through the quantile filter, with duplicate
+  edges weighted by multiplicity and unknown genes ignored, exactly as
+  `pcNet(priorNetwork=...)` in scTenifoldNet 1.4.3. Supported by both the
+  exact and randomized PC solvers; new `virt_knock/prior.py`.
+- **Memory check** (`check_memory`, `--no-memory-check`): port of
+  `scTenifoldNet::checkMemory` (same calibrated model and warning) called
+  after QC in the pipeline; new `virt_knock/memory.py`.
+- **Faithful locfdr empirical null** (`empirical.py`, `fit_empirical_null`,
+  `empirical_null_pvalues`): exact port of locfdr 1.1-8's `locmle` and the
+  `mlest` two-stage routine used by `scTenifoldKnk(dr_empiricalNull = TRUE)`.
+  Python-vs-R difference: delta 6.7e-16, sigma 3.3e-16, p-values 2.8e-16.
+  `--empirical-null` now uses this MLE (the previous median/MAD version is
+  still available as `empirical_null="robust"`); degenerate fits fall back to
+  the theoretical chi-square null, as R's `try()` does.
+
+### Changed
+
+- **Exact pcNet now runs on the GPU**: the secular-equation solve, the
+  ``WᵀZ`` coefficient product and the type-7 quantile filter all use
+  torch.float64 on CUDA (NumPy fallback, and automatic fallback if a CUDA
+  operation fails). Parity with the NumPy/R path is ~5e-15. Measured on the
+  real 7,627-gene TAC matrix: 10 networks in 7.5 s (0.75 s/net) instead of
+  33.2 s (3.3 s/net); isolated per-network time is ~0.36 s.
+- **Direction kernel and heat-kernel reconstruction on the GPU**: the
+  gene-gene Pearson correlation matrix is computed with chunked
+  torch.float64 on CUDA (correlation stage 5.3 s → 0.78 s, 6.8×), and
+  `heat_kernel` now reconstructs `V diag(w) Vᵀ` on the device instead of
+  moving the eigenvectors back for a CPU matmul (7,627² heat kernel
+  4.6 s → 2.6 s). The full direction kernel on the real matrix: 9.1 s → 6.5 s.
+- CP tensor decomposition remains randomly initialised (as in R's rTensor);
+  it is deterministic for a given `random_state` but cannot be bit-identical
+  to R — this is inherent to CP-ALS, not an implementation gap.
 
 ## 0.5.0 — exact upstream pipeline (PC networks + CP tensor decomposition)
 
