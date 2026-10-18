@@ -1,7 +1,59 @@
 # Changelog
 
 All notable changes to `virt_knock`. This project follows the scTenifoldKnk
-algorithm; version 0.4.0 tracks scTenifoldKnk 2.0.0.
+algorithm; version 0.5.0 completes the scTenifoldKnk 2.0 pipeline.
+
+## 0.5.0 — exact upstream pipeline (PC networks + CP tensor decomposition)
+
+### Added
+
+- **Exact PC networks** (`pc_network_exact`, `--pc-method exact`): line-for-line
+  port of `scTenifoldNet::pcNet` 1.4.3 (Gram eigendecomposition + vectorized
+  secular-equation rank-one downdates, float64). Matches the R source to
+  ~2e-15 in `scripts/validate_vs_r.py`. Now the default; `--pc-method
+  randomized` keeps the 0.4 randomized-SVD route.
+- **CP tensor decomposition** (`tensor_decompose_cp`, `--td-method cp`,
+  `--td-k`, `--td-max-iter`, `--td-n-decimal`): deterministic CP-ALS matching
+  the scTenifoldKnk denoising step (rank 3, max_iter 1000, tol 1e-5,
+  reconstruction averaged over networks, max-abs scaling, 3-decimal rounding).
+  Now the default; `--td-method mean` restores the 0.4 bootstrap mean.
+- **Mitochondrial-ratio QC** (`run_qc(max_mt_ratio=0.1)`,
+  `--max-mt-ratio`): matches `scTenifoldNet::scQC` (cells with > 10% of reads
+  from `MT-` genes are removed; negative value disables the filter).
+- **Benchmark script** `benchmark/bench_v100.py` (CPU/GPU; PC exact vs
+  randomized, CP, heat kernel, heat-kernel alignment for all knockouts,
+  direction kernel, optional full pipeline; JSON + Markdown output).
+
+### Fixed
+
+- Duplicate `-g` genes are de-duplicated (`gKO <- unique(gKO)` in R); they no
+  longer double the knockout effect.
+- Randomized PC network edge filtering used the pre-scaling threshold; the
+  quantile filter is now applied after max-abs scaling, and `q=0/1` disables
+  filtering as in R.
+- `differential_regulation()` / `differential_regulation_from_distances()`:
+  a string `ko_genes` is treated as one gene, unknown genes raise an error,
+  and `ko_genes=None` excludes no gene (R's `gKO = NULL`); the legacy
+  `n_ko_genes` rank-based fallback is now opt-in only.
+- Transcriptome-wide mode with `-g` where every requested gene is missing now
+  errors instead of silently running the whole transcriptome.
+- R's "knocked-out gene has no outgoing edges" numerical-noise warning is
+  emitted.
+- Constant-distance Box-Cox/Z follows R's degenerate path (`nD = d²`, `Z = NaN`);
+  `cal_fdr` leaves NA p-values as NA.
+- The manifold-alignment route now uses float64 (was float32).
+- `--signature` is validated before the run (needs `--direction` and at least
+  3 target genes, as R's `perturbationMap` requires).
+- Batch example defaults to `--transpose never` (genes × cells) and includes
+  the network/tensor settings in the WT cache name.
+
+### Changed
+
+- Defaults now match the R pipeline: `pc_method="exact"`, `td_method="cp"`,
+  CPM on, direction on, `max_mt_ratio=0.1`, `q=0.95` (R's
+  `scTenifoldKnk` default is 0.9; pass `--q 0.9` for that).
+- `--all-cells` documentation fixed: it disables cell subsampling but keeps
+  `-n` networks.
 
 ## 0.4.0 — scTenifoldKnk 2.0 workflow
 
@@ -59,16 +111,15 @@ algorithm; version 0.4.0 tracks scTenifoldKnk 2.0.0.
   TF), applies CPM normalization, and stores direction columns.
 - `.gitignore` no longer hides `tests/test_*.py`.
 
-### Known differences from scTenifoldKnk 2.0.0
+### Known differences from scTenifoldKnk 2.0.0 at 0.4.0
 
-- Tensor decomposition is the bootstrap mean, not a rank-`td_K` CP
-  decomposition.
-- PC networks use a randomized low-rank SVD, not the exact per-gene PCR of
-  `scTenifoldNet`; per-subsample gene dropping, prior networks and the
-  mitochondrial-read filter (`maxMTratio`) are not implemented.
-- The empirical null is a robust approximation of `locfdr::locfdr`.
+- Tensor decomposition was the bootstrap mean (0.5.0: CP is the default).
+- PC networks used randomized SVD (0.5.0: exact `pcNet` is the default);
+  prior networks and `checkMemory` are still not implemented.
+- The mitochondrial-read filter was missing (0.5.0: `max_mt_ratio`).
+- The empirical null is a robust approximation of `locfdr::locfdr` (unchanged).
 - The PCA layout of `perturbation_map` can differ from R by an overall sign of
-  the axes (singular-vector sign is arbitrary).
+  the axes (singular-vector sign is arbitrary; unchanged).
 
 ## 0.3.0 — species-aware enrichment
 

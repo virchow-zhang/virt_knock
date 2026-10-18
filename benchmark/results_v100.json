@@ -1,0 +1,148 @@
+{
+  "info": {
+    "device": "cuda",
+    "platform": "Windows-10-10.0.26300-SP0",
+    "python": "3.11.17",
+    "torch": "2.6.0+cu118",
+    "cuda_available": true,
+    "gpu": "Tesla V100-SXM2-16GB",
+    "gpu_memory_gb": 17.048272896,
+    "gpu_capability": [
+      7,
+      0
+    ],
+    "cuda_version": "11.8"
+  },
+  "config": {
+    "device": "cuda",
+    "genes": [
+      1000,
+      3000,
+      5000
+    ],
+    "cells": 20000,
+    "n_nets": 10,
+    "n_samp_cells": 500,
+    "n_comp": 3,
+    "q": 0.95,
+    "td_k": 3,
+    "td_max_iter": 1000,
+    "heat_t": 10.0,
+    "direction_t": 5.0,
+    "min_lib_size": 1000,
+    "min_percent": 0.05,
+    "seed": 42,
+    "matrix": null,
+    "sep": ",",
+    "transpose": false,
+    "skip_randomized": false,
+    "e2e": true,
+    "e2e_max_genes": 1500,
+    "output": "benchmark/results_v100"
+  },
+  "sizes": [
+    {
+      "n_genes": 1000,
+      "n_cells": 20000,
+      "synthetic_s": 0.9934811000130139,
+      "qc_s": 0.12048480001976714,
+      "cpm_s": 0.13352979999035597,
+      "n_genes_qc": 1000,
+      "n_cells_qc": 19715,
+      "pc_exact_total_s": 2.379038200015202,
+      "pc_exact_per_net_s": 0.23790382000152022,
+      "pc_exact_peak_gb": 0.02256384,
+      "pc_randomized_total_s": 10.52610650000861,
+      "pc_randomized_per_net_s": 1.052610650000861,
+      "pc_randomized_peak_gb": 0.025616384,
+      "cp_s": 0.04222569998819381,
+      "cp_fit": 0.4174831509590149,
+      "cp_peak_gb": 0.052519936,
+      "td_k": 3,
+      "pc_network_correlation": 0.803425179623668,
+      "heat_kernel_s": 0.033481999998912215,
+      "heat_kernel_peak_gb": 0.048604672,
+      "hk_all_knockouts_s": 0.5456860000267625,
+      "hk_all_knockouts_peak_gb": 0.00851968,
+      "hk_distances_shape": [
+        1000,
+        1000
+      ],
+      "direction_all_knockouts_s": 0.7457023999886587,
+      "direction_all_knockouts_peak_gb": 0.048604672,
+      "e2e_single_heat_s": 3.2741850999882445,
+      "e2e_single_manifold_s": 2.844476800004486,
+      "e2e_tw100_s": 3.4124096000450663
+    },
+    {
+      "n_genes": 3000,
+      "n_cells": 20000,
+      "synthetic_s": 2.8890706000383943,
+      "qc_s": 0.24810769996838644,
+      "cpm_s": 0.27343100000871345,
+      "n_genes_qc": 3000,
+      "n_cells_qc": 19724,
+      "pc_exact_total_s": 8.365462300018407,
+      "pc_exact_per_net_s": 0.8365462300018407,
+      "pc_exact_peak_gb": 0.036980736,
+      "pc_randomized_total_s": 30.214277799997944,
+      "pc_randomized_per_net_s": 3.0214277799997946,
+      "pc_randomized_peak_gb": 0.071867392,
+      "cp_s": 0.2633858000044711,
+      "cp_fit": 0.3608870506286621,
+      "cp_peak_gb": 0.40523008,
+      "td_k": 3,
+      "pc_network_correlation": 0.9178964493469584,
+      "heat_kernel_s": 0.44946230005007237,
+      "heat_kernel_peak_gb": 0.368772608,
+      "hk_all_knockouts_s": 1.3670725999982096,
+      "hk_all_knockouts_peak_gb": 0.00851968,
+      "hk_distances_shape": [
+        3000,
+        3000
+      ],
+      "direction_all_knockouts_s": 2.8019729999941774,
+      "direction_all_knockouts_peak_gb": 0.368772608
+    },
+    {
+      "n_genes": 5000,
+      "n_cells": 20000,
+      "synthetic_s": 4.661458299960941,
+      "qc_s": 0.38666950003243983,
+      "cpm_s": 0.4556270999601111,
+      "n_genes_qc": 5000,
+      "n_cells_qc": 19721,
+      "pc_exact_total_s": 16.40955689997645,
+      "pc_exact_per_net_s": 1.6409556899976452,
+      "pc_exact_peak_gb": 0.05447168,
+      "pc_randomized_total_s": 53.53795819997322,
+      "pc_randomized_per_net_s": 5.3537958199973215,
+      "pc_randomized_peak_gb": 0.153631744,
+      "cp_s": 0.7683462999993935,
+      "cp_fit": 0.4120773673057556,
+      "cp_peak_gb": 1.10952448,
+      "td_k": 3,
+      "pc_network_correlation": 0.9302080846730447,
+      "heat_kernel_s": 1.5599254999542609,
+      "heat_kernel_peak_gb": 1.008941056,
+      "hk_all_knockouts_s": 2.3931813000235707,
+      "hk_all_knockouts_peak_gb": 0.00851968,
+      "hk_distances_shape": [
+        5000,
+        5000
+      ],
+      "direction_all_knockouts_s": 6.042744300037157,
+      "direction_all_knockouts_peak_gb": 1.008941056
+    }
+  ],
+  "matmul": {
+    "seconds": 0.04012455999618396,
+    "tflops": 13.92789730033549,
+    "shape": [
+      832,
+      42507,
+      7901
+    ],
+    "dtype": "float32"
+  }
+}

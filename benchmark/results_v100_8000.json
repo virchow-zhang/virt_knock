@@ -1,0 +1,83 @@
+{
+  "info": {
+    "device": "cuda",
+    "platform": "Windows-10-10.0.26300-SP0",
+    "python": "3.11.17",
+    "torch": "2.6.0+cu118",
+    "cuda_available": true,
+    "gpu": "Tesla V100-SXM2-16GB",
+    "gpu_memory_gb": 17.048272896,
+    "gpu_capability": [
+      7,
+      0
+    ],
+    "cuda_version": "11.8"
+  },
+  "config": {
+    "device": "cuda",
+    "genes": [
+      8000
+    ],
+    "cells": 20000,
+    "n_nets": 10,
+    "n_samp_cells": 500,
+    "n_comp": 3,
+    "q": 0.95,
+    "td_k": 3,
+    "td_max_iter": 1000,
+    "heat_t": 10.0,
+    "direction_t": 5.0,
+    "min_lib_size": 1000,
+    "min_percent": 0.05,
+    "seed": 42,
+    "matrix": null,
+    "sep": ",",
+    "transpose": false,
+    "skip_randomized": false,
+    "e2e": false,
+    "e2e_max_genes": 1500,
+    "output": "benchmark/results_v100_8000"
+  },
+  "sizes": [
+    {
+      "n_genes": 8000,
+      "n_cells": 20000,
+      "synthetic_s": 8.662469399976544,
+      "qc_s": 0.6806141000124626,
+      "cpm_s": 0.993627000018023,
+      "n_genes_qc": 8000,
+      "n_cells_qc": 19726,
+      "pc_exact_total_s": 33.87879599997541,
+      "pc_exact_per_net_s": 3.387879599997541,
+      "pc_exact_peak_gb": 0.07652864,
+      "pc_randomized_total_s": 93.54454549995717,
+      "pc_randomized_per_net_s": 9.354454549995717,
+      "pc_randomized_peak_gb": 0.332487168,
+      "cp_s": 1.9473209999850951,
+      "cp_fit": 0.33165109157562256,
+      "cp_peak_gb": 2.825142272,
+      "td_k": 3,
+      "pc_network_correlation": 0.8920713815550602,
+      "heat_kernel_s": 5.547956600028556,
+      "heat_kernel_peak_gb": 2.569796608,
+      "hk_all_knockouts_s": 3.7224590000114404,
+      "hk_all_knockouts_peak_gb": 0.00851968,
+      "hk_distances_shape": [
+        8000,
+        8000
+      ],
+      "direction_all_knockouts_s": 14.241489800042473,
+      "direction_all_knockouts_peak_gb": 2.569796608
+    }
+  ],
+  "matmul": {
+    "seconds": 0.0400964199914597,
+    "tflops": 13.937672015781756,
+    "shape": [
+      832,
+      42507,
+      7901
+    ],
+    "dtype": "float32"
+  }
+}

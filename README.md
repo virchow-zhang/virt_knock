@@ -7,12 +7,20 @@
 
 GPU-accelerated implementation of the **scTenifoldKnk** algorithm (Osorio et al., *Patterns*, 2022) for predicting gene function via single-cell gene regulatory network perturbation.
 
-> **v0.4.0 — tracks scTenifoldKnk 2.0**: predicted **direction** of the response, **heat-kernel manifold alignment** that scores every knockout from one kernel, and **transcriptome-wide perturbation maps** against a reference signature.
-> GPU acceleration for PC network construction, manifold alignment and the heat kernel. Scales to large scRNA-seq matrices on a single GPU (CPU fallback).
+> **v0.5.0 — full scTenifoldKnk 2.0 pipeline**: an **exact** port of `scTenifoldNet::pcNet` (1.4.3), the rank-`td_K` **CP tensor decomposition**, **predicted direction** of the response, **heat-kernel manifold alignment** that scores every knockout from one kernel, and **transcriptome-wide perturbation maps** against a reference signature.
+> GPU acceleration for PC network construction, CP-ALS, manifold alignment and the heat kernel. Scales to large scRNA-seq matrices on a single GPU (CPU fallback).
 
 ---
 
-## What is new in 0.4.0 (scTenifoldKnk 2.0 parity)
+## What is new in 0.5.0 (exact upstream pipeline)
+
+- **Exact PC networks by default.** `pc_network_exact()` ports `scTenifoldNet::pcNet` 1.4.3 line-for-line: Gram eigendecomposition + secular-equation rank-one downdates, float64, matching R to ~2e-15 in the validation script. `--pc-method randomized` keeps the fast 0.4 approximation. On CPU the exact solver is often *faster* than the old randomized one as well.
+- **CP tensor decomposition by default.** `tensor_decompose_cp()` implements the CP-ALS denoising of scTenifoldKnk (`td_k=3`, `td_max_iter=1000`, `td_max_error=1e-5`, `td_n_decimal=3` rounding). `--td-method mean` restores the bootstrap mean of 0.4.
+- **Mitochondrial-ratio QC** (`max_mt_ratio=0.1`, as in `scTenifoldNet::scQC`), exposed as `--max-mt-ratio` (negative disables).
+- **Fixed**: duplicate `-g` genes no longer double the knockout effect (R does `gKO <- unique(gKO)`); the randomized-SVD edge filter was applied before scaling (wrong threshold) and is now fixed; `differential_regulation()` validates `ko_genes` like R (strings, unknown genes, no silent rank-based exclusion); missing `-g` genes in transcriptome-wide mode can no longer silently run the whole transcriptome; R's "no outgoing edges" warning is emitted; `q=0/1` disables edge filtering as in R; constant-distance Box-Cox/Z follows R's degenerate path; the manifold route is float64.
+- **Benchmark script** for CPU/GPU: `benchmark/bench_v100.py`.
+
+## What is new in 0.4.0 (scTenifoldKnk 2.0 features)
 
 | scTenifoldKnk 2.0 feature | virt_knock implementation | CLI |
 |:--|:--|:--|
@@ -21,12 +29,12 @@ GPU-accelerated implementation of the **scTenifoldKnk** algorithm (Osorio et al.
 | Transcriptome-wide perturbation (`transcriptomeWide`) | `scTenifoldKnkCUDA.run_transcriptome_wide()`, `TranscriptomeWideResult` | `--transcriptome-wide` |
 | Perturbation map against a signature (`perturbationMap`) | `perturbation_map()` with `signature` and `pca` layouts | `--signature FILE` |
 
-This release also fixes and aligns the pre-existing pipeline with scTenifoldKnk:
+0.4 also aligned the pre-existing statistics with scTenifoldKnk:
 
-- **CPM normalization** after QC (`cpm_normalize`), as in the R pipeline. Use `--no-cpm` when the input is already normalized (the pre-0.4 behaviour).
+- **CPM normalization** after QC (`cpm_normalize`). Use `--no-cpm` when the input is already normalized.
 - **Box-Cox statistics now follow `MASS::boxcox`** (geometric-mean scaling, Taylor series near λ = 0, same 1000-point grid), so Z-scores match the R package.
 - **Floating-point noise rule** (scTenifoldKnk ≥ 1.1.4): distances at the level of floating-point noise get p = 1 instead of being ranked as hits.
-- **Knocked-out genes are excluded** from the FC expectation by identity (already present, now documented and tested).
+- **Knocked-out genes are excluded** from the FC expectation by identity.
 - Optional **empirical null** (`--empirical-null`) as a robust approximation of `locfdr` (see *R parity* below).
 
 ---
@@ -45,32 +53,43 @@ Expression matrix          PC networks (bootstrap)        WT / KO comparison    
 
 The algorithm builds multiple gene regulatory networks from bootstrapped cell subsets, averages them into a WT tensor, simulates a knockout by zeroing the target gene's outgoing edges, then measures the response of every gene — either by non-linear manifold alignment of the WT/KO networks or, in 2.0 style, from the heat kernel of the WT network.
 
-## Why CUDA?
+## Performance on a Tesla V100
 
-The computational bottleneck is **PC network construction**: for each gene, regress it on all other genes via a low-rank SVD. On a typical scRNA-seq matrix (8,000 genes × 42,000 cells) the core operation is:
+Measured with `benchmark/bench_v100.py` on a **Tesla V100-SXM2-16GB** (PyTorch 2.6.0+cu118, CUDA 11.8, Windows; synthetic 5-module counts, 20,000 cells, 10 bootstrap networks × 500 cells, q=0.95, n_comp=3, td_k=3). Full JSON/Markdown results: [`benchmark/results_v100.json`](benchmark/results_v100.json), [`benchmark/results_v100.md`](benchmark/results_v100.md).
 
+| genes | PC exact (10 nets) | PC randomized | CP | heat kernel | hk all KOs | direction kernel |
+|--:|--:|--:|--:|--:|--:|--:|
+| 1,000 | 2.4 s | 10.5 s | 42 ms | 33 ms | 0.55 s | 0.75 s |
+| 3,000 | 8.4 s | 30.2 s | 0.26 s | 0.45 s | 1.4 s | 2.8 s |
+| 5,000 | 16.4 s | 53.5 s | 0.77 s | 1.6 s | 2.4 s | 6.0 s |
+| 8,000 | 33.9 s | 1.6 min | 1.9 s | 5.5 s | 3.7 s | 14.2 s |
+
+(8,000-gene run without the end-to-end block: [`benchmark/results_v100_8000.md`](benchmark/results_v100_8000.md), [`benchmark/results_v100_8000.json`](benchmark/results_v100_8000.json).)
+
+- **Dense matmul core** (832 × 42,507 @ 42,507 × 7,901, float32): **13.9 TFLOPS**, 40 ms/op.
+- **The exact PC solver is faster than the old randomized one** (3.3× at 5,000 genes, 2.8× at 8,000) as well as faithful to R. Its remaining cost is mostly the CPU-side secular-equation solve and edge filtering (`pc_network_exact` currently keeps those in NumPy); moving them to the GPU is a planned optimisation.
+- **The direction kernel is the most CPU-bound stage** (NumPy gene-gene correlation; 14 s at 8,000 genes). Moving it and the secular solve to the GPU are the next optimisation targets.
+- **Heat-kernel route**: one `eigh` + one product gives the perturbation distances of *every* gene as a knockout — 2.4 s for all 5,000 knockouts at 5,000 genes.
+- **End to end** (1,000 genes, 10 networks): single knockout 2.8 s (manifold) / 3.3 s (heat); transcriptome-wide 100 knockouts 3.4 s (network construction included each run; reuse `prepare()` to avoid rebuilding).
+
+Reproduce:
+
+```bash
+python benchmark/bench_v100.py --device cuda \
+    --genes 1000 3000 5000 --cells 20000 --n-nets 10 --n-samp-cells 500 \
+    --output benchmark/results_v100
 ```
-M = Qᵀ @ X      (832 × 42,507) @ (42,507 × 7,901)  =  559 GFLOPs per batch
-                                                         × 124 batches
-                                                         ─────────────────
-                                                         69 TFLOPs total
-```
 
-| Backend | Throughput (FP32) | Per-batch latency | PC network (est.) |
-|---------|------------------:|------------------:|------------------:|
-| **GPU (V100)** | **14.1 TFLOPS** | 39.5 ms | **22.5 s** |
-| CPU (MKL, 12-core) | 496 GFLOPS | 1,128 ms | ~160 s |
-| **Speedup** | — | **29×** | **~7×** |
-
-> Measured on a TESLA V100-16GB (14.1 TFLOPS peak FP32) vs an Intel Xeon (496 GFLOPS MKL). Matrix: (832 × 42,507) @ (42,507 × 7,901) = 559 GFLOPs per batch.
-
-The 2.0 heat-kernel route removes the per-knockout alignment entirely: **one** `eigh` of the WT network (GPU) plus one matrix product produce the perturbation distances of *every* gene as a knockout. This is the mode to use for screens over hundreds or thousands of genes.
+> The measurement machine had a CUDA 11.4-era driver (472.50), so a CUDA 11.8 PyTorch build was used. For newer drivers, the regular `cu126` wheels work unchanged.
 
 ## Installation
 
 ```bash
 # Requires PyTorch with CUDA (see https://pytorch.org)
 pip install torch --index-url https://download.pytorch.org/whl/cu126
+
+# On an older driver / V100 with CUDA 11.x drivers, use the CUDA 11.8 build:
+# pip install torch==2.6.0+cu118 --index-url https://download.pytorch.org/whl/cu118
 
 # Install virt_knock with enrichment support
 pip install "virt_knock[enrich] @ git+https://github.com/virchow-zhang/virt_knock.git"
@@ -113,7 +132,8 @@ virt_knock -i expression.tsv -g ETS1,FOXP3 -n 10 -c 500
 virt_knock -i expression.tsv --transcriptome-wide
 
 # Transcriptome-wide for selected genes, ranked against a disease-vs-control signature
-virt_knock -i expression.tsv --transcriptome-wide -g ETS1,FOXP3 \
+# (>=3 target genes: perturbation_map needs at least 3 knockout profiles)
+virt_knock -i expression.tsv --transcriptome-wide -g ETS1,FOXP3,GATA3 \
     --signature disease_vs_control.tsv
 
 # Mouse enrichment, input already normalized
@@ -212,7 +232,8 @@ import pandas as pd
 
 from virt_knock import (
     run_qc, cpm_normalize,
-    build_pc_networks, tensor_decompose_mean, strict_direction,
+    build_pc_networks, pc_network_exact, tensor_decompose_cp,
+    tensor_decompose_mean, strict_direction,
     virtual_knockout, manifold_alignment, differential_regulation,
     differential_regulation_from_distances,
     heat_kernel, hk_manifold_alignment, knockout_direction,
@@ -222,11 +243,13 @@ from virt_knock import (
 qc_data = run_qc(data, min_lib_size=1000)
 counts = cpm_normalize(qc_data)
 
-# 3. PC networks (GPU)
+# 3. PC networks (exact scTenifoldNet pcNet by default; method="randomized" for 0.4 behaviour)
 networks = build_pc_networks(counts, n_nets=10, n_samp_cells=500)
+# or one network directly:
+# net = pc_network_exact(counts[some_cells], n_comp=3, q=0.95, gene_names=counts.index)
 
-# 4. Tensor decomposition (bootstrap mean, see note below)
-wt = tensor_decompose_mean(networks, counts.index.to_numpy())
+# 4. Tensor decomposition (CP by default; tensor_decompose_mean for 0.4 behaviour)
+wt = tensor_decompose_cp(networks, gene_names=counts.index.to_numpy(), k=3)
 wt_arr = strict_direction(wt.values, lambd=0).T.copy()
 np.fill_diagonal(wt_arr, 0)
 wt = pd.DataFrame(wt_arr, index=wt.index, columns=wt.columns)  # rows = regulators
@@ -247,22 +270,30 @@ scores = knockout_direction(qc_data, gKO=[["Ets1"]], t=5)
 
 ### QC and normalization
 
-`run_qc` filters cells by library size and outlier status, and genes by detection rate and mean/sum expression. `cpm_normalize` then divides each cell by its library size (×1e6), matching `scTenifoldNet::cpmNormalization`. The QC matrix (raw counts after QC) is retained for the direction kernel, as in the R package.
+`run_qc` follows `scTenifoldNet::scQC`: it filters cells by library size, outlier status (1.5 × IQR) and mitochondrial-read ratio (`max_mt_ratio`, default 0.1; genes starting with `MT-`), and genes by detection rate and mean/sum expression. `cpm_normalize` then divides each cell by its library size (×1e6), matching `scTenifoldNet::cpmNormalization`. The QC matrix (raw counts after QC) is retained for the direction kernel, as in the R package.
 
-### PC network construction (GPU-accelerated)
+### PC network construction (exact, GPU-accelerated)
 
-For each gene *k*, we regress its expression vector **y** on all other genes **X₍₋ₖ₎** using **randomized low-rank SVD**:
+The default `pc_method="exact"` ports `scTenifoldNet::pcNet` 1.4.3. For each network:
 
-1. Precompute **XΩ** (random projection, one matmul)
-2. For each gene *k*: rank-1 update **X₍₋ₖ₎Ω = XΩ − outer(xₖ, ωₖ)**
-3. Batch QR decompositions (64 genes per batch)
-4. Batch back-projection **QᵀX** as one large matmul
+1. **Standardize** the non-constant genes across the sampled cells (mean 0, sample sd).
+2. **Gram eigenbasis** — decompose the smaller of `X Xᵀ` (cells × cells) and `XᵀX` (genes × genes), giving eigenvalues `d` (descending) and `Z = QᵀX` or `Z = √d Vᵀ`.
+3. **Secular equation** — for each gene, the top `n_comp` eigenpairs of the rank-one downdate `D − z zᵀ` are solved for all genes at once (origin/pole bracketing, quadratic step, bisection fallback), giving `W = Σᵢ uᵢ(uᵢᵀz)/μᵢ`.
+4. **Coefficients** — `A = Wᵀ Z` (genes × genes); then diagonal zeroing, optional symmetrization, max-abs scaling and the `q` quantile edge filter (0 < q < 1; q = 0 or 1 disables filtering, as in R).
 
-This reduces the per-gene cost from O(cells × genes) to O(cells × rank + genes × rank²). The R package uses an exact per-gene PCR solved from the Gram eigendecomposition; this implementation uses a randomized low-rank approximation for throughput. Rankings of genes are preserved in practice, but networks are not bit-identical to R.
+This is the exact per-gene PCR of the R package (max |difference| ≈ 2e-15 in `scripts/validate_vs_r.py`) and, because it uses only one small eigendecomposition plus one large matmul, it is GPU-friendly and often faster than the previous randomized approximation. `pc_method="randomized"` (`--pc-method randomized`) keeps the fast low-rank SVD route of 0.4:
 
-### Tensor decomposition
+- precompute `XΩ`, rank-1 update per gene, batched QR, batched back-projection.
 
-Bootstrap networks are averaged element-wise and rescaled to max |weight| = 1. The R package applies a rank-`td_K` CP decomposition before averaging; this implementation approximates the denoised network by the bootstrap mean for speed and memory. The approximation is documented here rather than claimed to be mathematically equivalent.
+### Tensor decomposition (CP, as scTenifoldKnk)
+
+The stacked bootstrap networks form a genes × genes × networks tensor. `td_method="cp"` (default) runs a deterministic CANDECOMP/PARAFAC ALS with rank `td_k = 3`, `td_max_iter = 1000`, `td_max_error = 1e-5`:
+
+```
+T ≈ Σ_r λ_r a_r ∘ b_r ∘ c_r
+```
+
+The reconstructed tensor is averaged over the network dimension, rescaled to max |weight| = 1 and rounded to `td_n_decimal = 3` decimals, matching `scTenifoldNet::tensorDecomposition`. CP has a random initialization (deterministic here given `random_state`), so it is not bit-identical to R's rTensor run — the rank-K reconstruction is the same algorithmic object. `--td-method mean` restores the 0.4 bootstrap mean.
 
 ### Manifold alignment (`ma_method="manifold"`, default for single/multi-gene knockouts)
 
@@ -320,19 +351,25 @@ In single-cell data, log1p(CPM) expression can still follow sequencing depth, wh
 | `--regress-lib-size` | `false` | Regress log library size out before the direction correlations |
 | `--empirical-null` | `false` | Robust empirical null p-values (approximation of `locfdr`) |
 | `--no-cpm` | `false` | Skip CPM normalization (input already normalized) |
-| `--signature` | — | Transcriptome-wide only: gene/score table for `perturbation_map` |
+| `--signature` | — | Transcriptome-wide only: gene/score table for `perturbation_map` (needs ≥3 target genes and directions on) |
 | `--enrich` | `false` | Run enrichment analysis (GSEA + ORA) after a single knockout |
 | `--species` | `human` | Species for enrichment databases (`human` or `mouse`) |
 | `-n`, `--n-nets` | `10` | Number of bootstrap networks |
 | `-c`, `--n-cells` | `500` | Cells per subsample |
-| `--all-cells` | `false` | Use all cells (equivalent to `--no-bootstrap` with `-n 1`) |
+| `--all-cells` | `false` | Use all cells in every network (still `-n` networks; set `-n 1` for a single network) |
 | `--no-bootstrap` | `false` | Use all cells in each network (no cell subsampling) |
 | `--n-comp` | `3` | PC components per gene regression |
-| `--q` | `0.95` | Quantile threshold for edge pruning |
+| `--pc-method` | `exact` | PC network solver: `exact` (scTenifoldNet pcNet) or `randomized` |
+| `--td-method` | `cp` | Tensor decomposition: `cp` (as scTenifoldKnk) or `mean` |
+| `--td-k` | `3` | CP rank |
+| `--td-max-iter` | `1000` | CP-ALS maximum iterations |
+| `--td-n-decimal` | `3` | Decimals kept after CP reconstruction |
+| `--q` | `0.95` | Quantile threshold for edge pruning (0/1 disables) |
 | `--strict-lambda` | `0` | Direction pruning strength (0 = off) |
 | `--ma-dim` | `2` | Manifold alignment dimension |
 | `--seed` | `42` | Random seed |
 | `--min-lib-size` | `1000` | Min library size per cell |
+| `--max-mt-ratio` | `0.1` | Max mitochondrial read fraction per cell (negative disables) |
 | `--min-percent` | `0.05` | Min fraction of cells expressing a gene |
 | `--sep` | `tab` | Field separator in input file |
 
@@ -359,11 +396,11 @@ output/transcriptome_wide_n10_20260607_120000/
 └── perturbation_map.png               # with --signature
 ```
 
-Signature file format: a two-column table (header `gene` / `score`) or a single score column with gene names in the index; tab-separated by default (`--sep`).
+Signature file format: a two-column table with a gene-identifier column and a numeric score column (header names are free, e.g. `gene` / `score`), tab-separated by default (`--sep`). `perturbation_map` requires at least 3 target genes (R's `perturbationMap` drops zero profiles and needs `nrow(P) >= 3`).
 
 ## Batch Pipeline
 
-`examples/batch_tf_knockout.py` runs virtual knockout on all TFs in a list from a shared WT network with resume support. Since 0.4 it can read every TF knockout from **one heat kernel** (`--ma-method heat`, the default), instead of running one manifold alignment per TF:
+`examples/batch_tf_knockout.py` runs virtual knockout on all TFs in a list from a shared WT network with resume support. The WT network uses the same defaults as the CLI (exact `pcNet` + CP; `--pc-method` / `--td-method` switch), and since 0.4 every TF knockout is read from **one heat kernel** (`--ma-method heat`, the default), instead of running one manifold alignment per TF:
 
 ```bash
 # Heat-kernel TF screen (all distances from one kernel) + enrichment
@@ -372,16 +409,21 @@ python examples/batch_tf_knockout.py -m expr.csv.gz -o ./output_batch --tf-list 
 # Manifold alignment per TF (slower, original route)
 python examples/batch_tf_knockout.py -m expr.csv.gz -o ./output_batch --tf-list tf_list.txt --ma-method manifold
 
+# 0.4-style bootstrapped networks instead of the exact/CP defaults
+python examples/batch_tf_knockout.py -m expr.csv.gz -o ./output_batch --tf-list tf_list.txt \
+    --pc-method randomized --td-method mean
+
 # GPU-only mode (skip enrichment)
 python examples/batch_tf_knockout.py -m expr.csv.gz -o ./output_batch --tf-list tf_list.txt --no-enrich
 ```
 
 ## R parity
 
-The 2.0 features are validated against the R sources by `scripts/validate_vs_r.py` (skipped automatically when R/`Rscript` or the scTenifoldKnk sources are unavailable). With the same inputs (WT network, QC counts, distances, embeddings), the maximum absolute difference from R is:
+The R implementations are validated by `scripts/validate_vs_r.py`, which `source()`s the scTenifoldKnk 2.0 / scTenifoldNet 1.4.3 sources directly (skipped automatically when R/`Rscript` or the sources are unavailable). With the same inputs (counts, WT network, distances, embeddings), the maximum absolute difference from R is:
 
 | Function | max abs difference |
 |:--|--:|
+| `pcNet` (exact PC network, scTenifoldNet 1.4.3) | ~2e-15 |
 | `heatKernel` | ~1e-15 |
 | `hkManifoldAlignment` | ~3e-14 |
 | `knockoutDirection` | ~2e-14 |
@@ -392,9 +434,8 @@ The 2.0 features are validated against the R sources by `scripts/validate_vs_r.p
 
 Remaining differences from the R package:
 
-- **Tensor decomposition** is the bootstrap mean, not a rank-`td_K` CP decomposition.
-- **PC networks** use a randomized low-rank SVD, not the exact per-gene PCR of `scTenifoldNet`; per-subsample gene dropping and prior networks are not implemented.
-- **QC** does not implement the mitochondrial-read fraction filter (`maxMTratio`) or `checkMemory`; remove ribosomal/mitochondrial genes explicitly (see Recommendations).
+- **Tensor decomposition**: CP has a random initialization *in R too* (rTensor `cpDecomposition`), so it is not bit-identical; the implementation here is deterministic given `--seed`, uses the same rank/iteration/tolerance/rounding settings, and is validated by exact low-rank recovery and against tensorly's independent CP implementation.
+- **Prior networks** (`nc_priorNetwork`) and `checkMemory` are not implemented; per-subsample zero-expression genes are handled as constant genes (same zero rows/columns as R's padding).
 - **Empirical null** is a robust median/MAD approximation of `locfdr::locfdr`, not a bit-exact port.
 - The **PCA layout** of `perturbation_map` can differ from R by an overall sign of the axes (the singular-vector sign is arbitrary in both implementations).
 
