@@ -310,3 +310,52 @@ write.csv(knockoutDirection(X, gKO = 'g1', t = 5, regressLibSize = TRUE), 'dirRe
             rtol=0,
             atol=1e-8,
         )
+
+
+@GPU_ONLY
+def test_heat_kernel_tensor_matches_numpy():
+    from virt_knock.heat import heat_kernel
+
+    rng = np.random.default_rng(11)
+    n = 80
+    a = rng.normal(size=(n, n))
+    a = (a + a.T) / 2.0
+    numpy_kernel = heat_kernel(a, t=4.0)
+    tensor_kernel = heat_kernel(a, t=4.0, return_tensor=True)
+    assert tensor_kernel.device.type == "cuda"
+    np.testing.assert_allclose(tensor_kernel.detach().cpu().numpy(),
+                               numpy_kernel, atol=1e-12)
+
+
+@GPU_ONLY
+def test_hk_device_tensor_matches_dataframe_and_kernel_effect():
+    from virt_knock.heat import (heat_kernel, hk_manifold_alignment,
+                                 kernel_effect)
+
+    rng = np.random.default_rng(12)
+    n_genes, n_cells = 60, 50
+    counts = pd.DataFrame(
+        rng.poisson(5.0, size=(n_genes, n_cells)),
+        index=[f"g{i}" for i in range(n_genes)],
+        columns=[f"c{i}" for i in range(n_cells)],
+    )
+    a = rng.normal(size=(n_genes, n_genes))
+    wt = pd.DataFrame((a + a.T) / 2.0, index=counts.index,
+                      columns=counts.index)
+    ko = [["g0"], ["g1", "g3"], ["g5"]]
+
+    numpy_kernel = heat_kernel(wt, t=10.0)
+    tensor_kernel = heat_kernel(wt, t=10.0, return_tensor=True)
+    dataframe_dist = hk_manifold_alignment(wt, counts, gKO=ko, t=10.0,
+                                           H=numpy_kernel)
+    tensor_dist = hk_manifold_alignment(wt, counts, gKO=ko, t=10.0,
+                                        H=tensor_kernel, return_tensor=True)
+    assert tensor_dist.device.type == "cuda"
+    np.testing.assert_allclose(tensor_dist.detach().cpu().numpy(),
+                               dataframe_dist.to_numpy(), atol=1e-12)
+
+    stats = log_cpm(counts)
+    from_numpy = kernel_effect(numpy_kernel, stats, ko)
+    from_tensor = kernel_effect(tensor_kernel, stats, ko, return_tensor=True)
+    np.testing.assert_allclose(from_tensor.detach().cpu().numpy(),
+                               from_numpy, atol=1e-12)

@@ -305,7 +305,7 @@ def test_pipeline_exact_pc_and_cp_tensor():
 
 def test_version_and_public_exports():
     import virt_knock
-    assert virt_knock.__version__ == "0.6.1"
+    assert virt_knock.__version__ == "0.6.2"
     for name in ("pc_network_exact", "tensor_decompose_cp", "heat_kernel",
                  "perturbation_map", "scTenifoldKnkCUDA"):
         assert hasattr(virt_knock, name)

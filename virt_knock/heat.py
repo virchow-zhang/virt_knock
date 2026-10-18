@@ -256,7 +256,7 @@ def _heat_kernel_torch(matrix_t: "torch.Tensor", t: float,
 
 
 def heat_kernel(X: _Matrix, t: float = 10.0, symmetric: bool = True,
-                device=None) -> np.ndarray:
+                device=None, return_tensor: bool = False):
     """Spectral heat kernel of a gene-gene matrix.
 
     Computes ``H = sum_k exp(t * (lambda_k / lambda_max - 1)) v_k v_k^T`` from
@@ -276,11 +276,14 @@ def heat_kernel(X: _Matrix, t: float = 10.0, symmetric: bool = True,
     device : str or torch.device, optional
         Device for the eigendecomposition and the reconstruction matmul.
         ``None`` uses the module default (CUDA when available, otherwise CPU).
-        The result is always returned as a NumPy float64 array.
+    return_tensor : bool, default False
+        Return the float64 torch tensor on ``device`` instead of a NumPy array.
+        Use this to keep the kernel on the GPU for
+        :func:`hk_manifold_alignment(..., H=...)`.
 
     Returns
     -------
-    numpy.ndarray
+    numpy.ndarray or torch.Tensor
         Square float64 heat kernel of the same dimension as ``X``.
 
     Raises
@@ -304,6 +307,12 @@ def heat_kernel(X: _Matrix, t: float = 10.0, symmetric: bool = True,
         matrix = (matrix + matrix.T) / 2.0
     elif not _is_symmetric(matrix):
         raise ValueError("'X' is not symmetric; use 'symmetric = True'")
+
+    if return_tensor and torch is not None:
+        dev = DEVICE if device is None else torch.device(device)
+        matrix_t = torch.from_numpy(
+            np.ascontiguousarray(matrix, dtype=np.float64)).to(dev)
+        return _heat_kernel_torch(matrix_t, t_value, symmetric=False)
 
     if torch is not None:
         dev = DEVICE if device is None else torch.device(device)
@@ -500,8 +509,8 @@ _regress_lib_size_impl = regress_lib_size
 # ─── 3. Kernel effect of a knockout ────────────────────────────────────────
 
 def kernel_effect(
-    H: _Matrix, stats: _Stats, gKOs: Any
-) -> np.ndarray:
+    H: _Matrix, stats: _Stats, gKOs: Any, return_tensor: bool = False
+):
     """Signed expression change of every gene for each knockout.
 
     Port of R's ``.kernelEffect``. For a knockout set ``ko``::
@@ -511,18 +520,22 @@ def kernel_effect(
 
     Parameters
     ----------
-    H : array_like or pandas.DataFrame
-        Heat kernel (genes x genes), e.g. from :func:`heat_kernel`.
+    H : array_like, pandas.DataFrame or torch.Tensor
+        Heat kernel (genes x genes), e.g. from :func:`heat_kernel`.  A torch
+        tensor keeps the computation on the GPU; in that case its rows/columns
+        must follow ``stats["genes"]``.
     stats : dict
         Output of :func:`log_cpm` (gene names are taken from ``stats["genes"]``
         unless ``H`` is a DataFrame, whose index then defines them).
     gKOs : list
         One element per knockout; each element is a gene name or a sequence
         of gene names.
+    return_tensor : bool, default False
+        Return the float64 torch tensor on the device instead of a NumPy array.
 
     Returns
     -------
-    numpy.ndarray
+    numpy.ndarray or torch.Tensor
         Matrix (n_knockouts x n_genes) of signed changes.
     """
     mu_raw = np.asarray(_get_stat(stats, "mu"), dtype=np.float64).reshape(-1)
@@ -531,6 +544,48 @@ def kernel_effect(
         raise ValueError("'stats[\"mu\"]' and 'stats[\"sd\"]' must have equal length")
 
     stats_genes = _stats_genes(stats)
+    if torch is not None and (torch.is_tensor(H) or return_tensor):
+        if torch.is_tensor(H):
+            if H.ndim != 2 or H.shape[0] != H.shape[1]:
+                raise ValueError("'H' must be a square matrix")
+            h_genes = list(stats_genes)
+            if H.shape[0] != len(h_genes):
+                raise ValueError(
+                    "'H' has a different number of genes than 'stats'"
+                )
+            matrix_t = H.to(dtype=torch.float64)
+        else:
+            matrix_raw, h_genes = _matrix_and_gene_names(H, stats_genes)
+            matrix_t = torch.tensor(matrix_raw, dtype=torch.float64,
+                                    device=DEVICE)
+        if len(h_genes) == len(stats_genes) and list(h_genes) == list(stats_genes):
+            mu, sd = mu_raw, sd_raw
+        else:
+            if set(stats_genes) != set(h_genes):
+                missing = [g for g in h_genes if g not in set(stats_genes)]
+                raise ValueError(
+                    "The following genes are not present in 'stats': "
+                    + ", ".join(str(g) for g in _unique(missing))
+                )
+            position = {gene: index for index, gene in enumerate(stats_genes)}
+            order = [position[gene] for gene in h_genes]
+            mu, sd = mu_raw[order], sd_raw[order]
+        mu_t = torch.tensor(mu, dtype=torch.float64, device=matrix_t.device)
+        sd_t = torch.tensor(sd, dtype=torch.float64, device=matrix_t.device)
+        ko_sets = _as_ko_sets(gKOs)
+        gene_position = {gene: index for index, gene in enumerate(h_genes)}
+        ko_indices = []
+        for ko in ko_sets:
+            missing = [g for g in ko if g not in gene_position]
+            if missing:
+                raise ValueError(
+                    "The following genes are not present in 'H': "
+                    + ", ".join(str(g) for g in _unique(missing))
+                )
+            ko_indices.append([gene_position[g] for g in ko])
+        effect_t = _kernel_effect_torch(matrix_t, mu_t, sd_t, ko_indices)
+        return effect_t if return_tensor else effect_t.detach().cpu().numpy()
+
     matrix, h_genes = _matrix_and_gene_names(H, stats_genes)
 
     # Align stats to the gene order of H (R indexes by name).
@@ -597,7 +652,8 @@ def hk_manifold_alignment(
     t: float = 10.0,
     H: Optional[_Matrix] = None,
     gene_names: Optional[Sequence[Any]] = None,
-) -> pd.DataFrame:
+    return_tensor: bool = False,
+):
     """Heat-kernel (hk) manifold alignment distances for knockouts.
 
     Port of R's ``hkManifoldAlignment``. The heat kernel of the WT network is
@@ -623,17 +679,24 @@ def hk_manifold_alignment(
         gene separately.
     t : float, default 10.0
         Diffusion time of the heat kernel (ignored when ``H`` is given).
-    H : array_like or pandas.DataFrame, optional
+    H : array_like, pandas.DataFrame or torch.Tensor, optional
         Pre-computed heat kernel of ``wt_network``, to reuse across calls.
+        A torch tensor (e.g. ``heat_kernel(..., return_tensor=True)``) keeps
+        the whole distance computation on the GPU; its rows/columns must
+        follow the network gene order.
     gene_names : sequence, optional
         Gene names of the network rows/columns. Required when ``wt_network``
         is a plain array and ``counts`` is not a DataFrame with matching rows.
+    return_tensor : bool, default False
+        Return the float64 distance tensor on the device instead of a
+        DataFrame.
 
     Returns
     -------
-    pandas.DataFrame
-        Distances (n_knockouts x n_genes), index named by the knocked-out
-        genes (joined with ``"+"``), columns named by the network genes.
+    pandas.DataFrame or torch.Tensor
+        Distances (n_knockouts x n_genes); the DataFrame index is named by the
+        knocked-out genes (joined with ``"+"``) and its columns by the network
+        genes.
     """
     # --- network genes -----------------------------------------------------
     if isinstance(wt_network, pd.DataFrame):
@@ -697,12 +760,69 @@ def hk_manifold_alignment(
             + ", ".join(str(gene) for gene in _unique(missing))
         )
 
+    # --- GPU path ----------------------------------------------------------
+    device = _correlation_device()
+    if device is not None:
+        try:
+            if torch.is_tensor(H):
+                if H.ndim != 2 or H.shape[0] != H.shape[1]:
+                    raise ValueError("'H' must be a square matrix")
+                if H.shape[0] != len(genes):
+                    raise ValueError(
+                        "'H' has a different number of genes than the WT network"
+                    )
+                kernel_t = H.to(device=device, dtype=torch.float64)
+            elif H is None:
+                network_t = torch.tensor(network, dtype=torch.float64,
+                                         device=device)
+                network_t.fill_diagonal_(0.0)
+                kernel_t = _heat_kernel_torch(network_t, t)
+            else:
+                kernel_np, kernel_genes = _matrix_and_gene_names(H, genes)
+                if list(kernel_genes) != list(genes):
+                    if (len(kernel_genes) == len(genes)
+                            and set(kernel_genes) == set(genes)):
+                        order = [list(kernel_genes).index(g) for g in genes]
+                        kernel_np = kernel_np[np.ix_(order, order)]
+                    else:
+                        raise ValueError(
+                            "'H' must be the heat kernel of 'wt_network'"
+                        )
+                kernel_t = torch.tensor(kernel_np, dtype=torch.float64,
+                                        device=device)
+
+            _L_t, mu_t, sd_t, _lib_t = _log_cpm_gpu(counts, genes, device)
+            ko_indices = [[gene_position[g] for g in ko] for ko in ko_sets]
+            effect = _kernel_effect_torch(kernel_t, mu_t, sd_t, ko_indices)
+            distances_t = effect.abs()
+            n_ko, n_g = len(ko_sets), len(genes)
+            mask = torch.zeros((n_ko, n_g), dtype=torch.bool, device=device)
+            values = torch.zeros((n_ko, n_g), dtype=torch.float64,
+                                 device=device)
+            for row, ko in enumerate(ko_sets):
+                columns = torch.tensor([gene_position[g] for g in ko],
+                                       dtype=torch.long, device=device)
+                mask[row, columns] = True
+                values[row, columns] = mu_t[columns]
+            distances_t = torch.where(mask, values, distances_t)
+            if return_tensor:
+                return distances_t
+            return pd.DataFrame(
+                distances_t.detach().cpu().numpy(),
+                index=_ko_names(ko_sets), columns=list(genes),
+            )
+        except (RuntimeError, NotImplementedError, MemoryError):
+            pass  # fall back to the NumPy route below
+
     # --- heat kernel -------------------------------------------------------
     if H is None:
         # R: diag(WT) <- 0; H <- heatKernel(WT, t)
         network_free = network.copy()
         np.fill_diagonal(network_free, 0.0)
         kernel = heat_kernel(network_free, t=t)
+    elif torch is not None and torch.is_tensor(H):
+        kernel = H.detach().cpu().numpy()
+        kernel_genes = list(genes)
     else:
         kernel, kernel_genes = _matrix_and_gene_names(H, genes)
         if list(kernel_genes) != list(genes):
@@ -734,6 +854,8 @@ def hk_manifold_alignment(
             ko_values[row, column] = mu[stats_position[gene]]
     distances = np.where(ko_mask, ko_values, distances)
 
+    if return_tensor and torch is not None:
+        return torch.tensor(distances, dtype=torch.float64, device=DEVICE)
     return pd.DataFrame(
         distances, index=_ko_names(ko_sets), columns=list(genes)
     )
@@ -886,23 +1008,16 @@ def _pearson_correlation(expression: np.ndarray) -> np.ndarray:
     return _pearson_correlation_numpy(matrix)
 
 
-def _direction_gpu(
+def _log_cpm_gpu(
     counts: _Matrix,
     gene_names: Sequence[Any],
-    ko_sets: Sequence[Sequence[Any]],
-    t: float,
-    regress_lib_size: bool,
-) -> Optional[np.ndarray]:
-    """Whole direction kernel on the GPU (log-CPM, correlation, heat kernel).
+    device: "torch.device",
+):
+    """log1p(CPM) matrix and per-gene mean/sd, computed on the device.
 
-    Returns ``None`` when no CUDA device with float64 support is available;
-    callers then use the NumPy route.
+    Only the requested gene rows are densified on the host; library sizes are
+    computed over all genes of ``counts``, as R's ``.logCPM`` does.
     """
-    device = _correlation_device()
-    if device is None:
-        return None
-
-    # Only the requested genes are densified; library sizes use all genes.
     if isinstance(counts, pd.DataFrame):
         all_genes = list(counts.index)
         position = {}
@@ -931,7 +1046,27 @@ def _direction_gpu(
     sd = torch.sqrt((centred * centred).mean(dim=1))
     sd = torch.where(sd == 0.0,
                      torch.full_like(sd, float("nan")), sd)
+    return L, mu, sd, lib_t
 
+
+def _direction_gpu(
+    counts: _Matrix,
+    gene_names: Sequence[Any],
+    ko_sets: Sequence[Sequence[Any]],
+    t: float,
+    regress_lib_size: bool,
+) -> Optional[np.ndarray]:
+    """Whole direction kernel on the GPU (log-CPM, correlation, heat kernel).
+
+    Returns ``None`` when no CUDA device with float64 support is available;
+    callers then use the NumPy route.
+    """
+    device = _correlation_device()
+    if device is None:
+        return None
+
+    L, mu, sd, lib_t = _log_cpm_gpu(counts, gene_names, device)
+    centred = L - mu[:, None]
     n_cells = int(L.shape[1])
     if regress_lib_size and n_cells > 1:
         ll = torch.log(lib_t)
@@ -959,7 +1094,7 @@ def _direction_gpu(
     ko_indices = [[gene_position[g] for g in ko] for ko in ko_sets]
     effect = _kernel_effect_torch(kernel, mu, sd, ko_indices)
     result = effect.detach().cpu().numpy()
-    del sub_t, lib_t, L, centred, mu, sd, correlation, kernel, effect
+    del L, mu, sd, lib_t, centred, correlation, kernel, effect
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return result

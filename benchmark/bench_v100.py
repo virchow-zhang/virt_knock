@@ -256,7 +256,9 @@ def bench_size(args, device, n_genes, data=None):
 
     # Heat kernel
     print("[5/7] Heat kernel ...")
-    H, t_heat, mem_heat = timed(device, lambda: heat_kernel(wt, t=args.heat_t))
+    H, t_heat, mem_heat = timed(
+        device, lambda: heat_kernel(wt, t=args.heat_t,
+                                    return_tensor=device.type == "cuda"))
     result["heat_kernel_s"] = t_heat
     result["heat_kernel_peak_gb"] = mem_heat
     print(f"    {wt.shape[0]}x{wt.shape[1]} heat kernel in {_fmt(t_heat)} "
