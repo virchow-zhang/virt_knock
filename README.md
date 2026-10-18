@@ -7,10 +7,17 @@
 
 GPU-accelerated implementation of the **scTenifoldKnk** algorithm (Osorio et al., *Patterns*, 2022) for predicting gene function via single-cell gene regulatory network perturbation.
 
-> **v0.6.1 — all-GPU direction path**: `log_cpm` and `kernel_effect` are vectorised/copy-lean, and the whole direction kernel (log-CPM → optional depth regression → correlation → heat kernel → effect) stays in float64 on the GPU. Everything from 0.6.0 and 0.5 remains.
+> **v0.6.2 — device-tensor API**: the heat kernel, log-CPM statistics and hk-alignment distances can stay in float64 on the GPU (`heat_kernel(return_tensor=True)`, `hk_manifold_alignment(H=<tensor>, return_tensor=True)`), removing the last host round trip. Everything from 0.6.1 and 0.5 remains.
 > GPU acceleration for PC network construction, CP-ALS, manifold alignment, the heat kernel and the direction kernel. Scales to large scRNA-seq matrices on a single GPU (CPU fallback).
 
 ---
+
+## What is new in 0.6.2 (device-tensor API)
+
+- **`heat_kernel(..., return_tensor=True)`** returns a float64 torch tensor on the device instead of a NumPy copy.
+- **`hk_manifold_alignment(..., H=<tensor>, return_tensor=True)`** accepts a device heat kernel (or computes one on the device when `H=None`) and keeps the log-CPM stats, kernel effect and distance matrix on the GPU; only the final table is copied back when `return_tensor=False`.
+- **`kernel_effect(..., return_tensor=True)`** consumes/returns device tensors (heat kernel in `stats["genes"]` order).
+- Real 7,627-gene matrix: heat kernel 3.8 s → **2.1–2.3 s** (no D2H); hk alignment for all knockouts 1.57 s → **1.2–1.8 s**. Values are identical (`max |diff| = 0` in the parity tests).
 
 ## What is new in 0.6.1 (last CPU hotspots removed)
 
@@ -76,16 +83,17 @@ Measured with `benchmark/bench_v100.py` on a **Tesla V100-SXM2-16GB** (PyTorch 2
 
 | genes | PC exact (10 nets) | PC randomized | CP | heat kernel | hk all KOs | direction kernel |
 |--:|--:|--:|--:|--:|--:|--:|
-| 1,000 | 1.2 s | 10.2 s | 54 ms | 24 ms | 0.27 s | 0.14 s |
-| 3,000 | 1.5 s | 30.8 s | 0.29 s | 0.24 s | 0.96 s | 0.69 s |
-| 5,000 | 2.8 s | 53.6 s | 0.81 s | 0.88 s | 1.7 s | 1.5 s |
-| 8,000 | 4.8 s | 1.7 min | 2.8 s | 2.5 s | 4.0 s | 3.9 s |
+| 1,000 | 1.4 s | 11.1 s | 53 ms | 21 ms | 0.19 s | 0.17 s |
+| 3,000 | 1.6 s | 32.6 s | 0.31 s | 0.22 s | 0.62 s | 0.65 s |
+| 5,000 | 3.2 s | 60.9 s | 1.1 s | 0.77 s | 1.4 s | 1.8 s |
+| 8,000 | 4.3 s | 1.7 min | 2.3 s | 2.4 s | 2.2 s | 3.8 s |
 
 - **Dense matmul core** (832 × 42,507 @ 42,507 × 7,901, float32): **14.0 TFLOPS**, 40 ms/op.
 - **Exact PC solver on the GPU**: the secular solve, coefficient product and quantile filter run in torch.float64 on CUDA; per network 0.36 s at 7,627 genes. It is ~19× faster than the old randomized approximation at 5,000 genes and far more faithful to R (on real data their networks correlate only 0.60).
-- **Direction kernel entirely on the GPU** (0.6.1): log1p(CPM), optional library-size regression, correlation, heat kernel and kernel effect stay in float64 on device; only the score matrix is copied back. 8,000 genes: 9.6 s (0.6.0) → **3.9 s**; at 1,000 genes 0.14 s.
-- **Heat-kernel route**: one `eigh` + one product gives the perturbation distances of *every* gene as a knockout — 1.7 s for all 5,000 knockouts at 5,000 genes.
-- **End to end** (1,000 genes, 10 networks): single knockout 1.7 s (manifold) / 1.9 s (heat); transcriptome-wide 100 knockouts 1.9 s (network construction included each run; reuse `prepare()` to avoid rebuilding).
+- **Direction kernel entirely on the GPU** (0.6.1): log1p(CPM), optional library-size regression, correlation, heat kernel and kernel effect stay in float64 on device; only the score matrix is copied back. 8,000 genes: 9.6 s (0.6.0) → **3.8 s**.
+- **Heat kernel stays on the device** (0.6.2, `return_tensor=True`): 8,000-gene kernel 2.4 s, and all 8,000 knockouts 2.2 s (was 4.0 s when the kernel was copied back and consumed on the CPU).
+- **Heat-kernel route**: one `eigh` + one product gives the perturbation distances of *every* gene as a knockout — 1.4 s for all 5,000 knockouts at 5,000 genes.
+- **End to end** (1,000 genes, 10 networks): single knockout 1.9 s (manifold) / 1.9 s (heat); transcriptome-wide 100 knockouts 1.8 s (network construction included each run; reuse `prepare()` to avoid rebuilding).
 
 ### Real-data benchmark (mouse TAC scRNA-seq)
 
@@ -93,13 +101,13 @@ Measured with `benchmark/bench_v100.py` on a **Tesla V100-SXM2-16GB** (PyTorch 2
 
 | stage | time |
 |:--|--:|
-| QC + CPM | 5.8 s |
+| QC + CPM | 6.3 s |
 | PC exact (10 nets) | 4.3 s (0.43 s/net) |
-| PC randomized (10 nets) | 90.3 s (9.0 s/net) |
-| CP tensor (fit 0.31, 8 iterations) | 2.4 s |
-| heat kernel (7,627²) | 2.4 s |
-| heat-kernel manifold alignment, all 7,627 knockouts | 2.0 s |
-| direction kernel, all 7,627 knockouts | 3.1 s |
+| PC randomized (10 nets) | 93.5 s (9.3 s/net) |
+| CP tensor (fit 0.31, 8 iterations) | 2.1 s |
+| heat kernel (7,627², kept on device) | 2.3 s |
+| heat-kernel manifold alignment, all 7,627 knockouts | 1.8 s |
+| direction kernel, all 7,627 knockouts | 3.2 s |
 
 **The exact and randomized PC networks correlate only 0.60 on this real matrix** (0.93 on synthetic data): the old randomized approximation can materially change the network, which is why exact `pcNet` is the default now. Results: [`benchmark/results_v100_real_cardio_optimized.md`](benchmark/results_v100_real_cardio_optimized.md) / [`.json`](benchmark/results_v100_real_cardio_optimized.json).
 
@@ -351,7 +359,7 @@ Knocking out gene *x* removes its mean log1p(CPM) expression, which diffuses ove
 Δ_g = −(mean(x) / sd(x)) · H[x, g] · sd(g)
 ```
 
-The perturbation distance of gene *g* is `|Δ_g|`; for the knocked-out genes themselves it is their mean log1p(CPM). All distances come from one eigendecomposition and one matrix product, so the cost does not grow with the number of knockouts. `t` is controlled by `ma_heat_t` (`--heat-t`, default 10). Both the eigendecomposition and the `V diag(w) Vᵀ` reconstruction run on the GPU (float64); the kernel is copied back once.
+The perturbation distance of gene *g* is `|Δ_g|`; for the knocked-out genes themselves it is their mean log1p(CPM). All distances come from one eigendecomposition and one matrix product, so the cost does not grow with the number of knockouts. `t` is controlled by `ma_heat_t` (`--heat-t`, default 10). Both the eigendecomposition and the `V diag(w) Vᵀ` reconstruction run on the GPU (float64). Use `heat_kernel(..., return_tensor=True)` and `hk_manifold_alignment(..., H=<tensor>)` to keep the kernel and all hk distances on the device (0.6.2); otherwise the kernel is copied back once.
 
 ### Direction of the response
 

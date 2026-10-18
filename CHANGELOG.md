@@ -1,7 +1,33 @@
 # Changelog
 
 All notable changes to `virt_knock`. This project follows the scTenifoldKnk
-algorithm; version 0.6.1 removes the remaining CPU hotspots in the heat/direction path.
+algorithm; version 0.6.2 adds a device-tensor interface so the heat kernel and
+hk alignment can stay on the GPU.
+
+## 0.6.2 — device-tensor API (no heat-kernel round trip)
+
+### Added
+
+- `heat_kernel(..., return_tensor=True)` returns the float64 heat kernel as a
+  torch tensor on the selected device instead of copying it to the host.
+- `kernel_effect(..., return_tensor=True)` accepts a torch heat kernel (in the
+  `stats["genes"]` order) and returns a device tensor; the NumPy/DataFrame
+  routes are unchanged.
+- `hk_manifold_alignment(..., return_tensor=False)` accepts `H` as a torch
+  tensor (or computes it on the device when `H=None`) and keeps the log-CPM
+  stats, kernel effect and distance matrix entirely in float64 on the GPU; the
+  final table is only copied back when `return_tensor=False`.
+- `benchmark/bench_v100.py` now keeps the synthetic/real heat kernel on the
+  device when running on CUDA.
+
+### Measured (real GSE120064, 7,627 genes)
+
+| stage | 0.6.1 | 0.6.2 |
+|:--|--:|--:|
+| heat kernel (numpy output) | 3.8 s | **2.1 s** (device tensor) |
+| hk alignment, all 7,627 knockouts | 1.57 s | **1.21 s** (H on device) |
+
+Values are identical (`max |diff| = 0` in the parity test).
 
 ## 0.6.1 — vectorised log-CPM / kernel effect; the whole direction kernel on the GPU
 
