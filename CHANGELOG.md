@@ -1,7 +1,37 @@
 # Changelog
 
 All notable changes to `virt_knock`. This project follows the scTenifoldKnk
-algorithm; version 0.6.0 removes the remaining CPU bottlenecks and approximations.
+algorithm; version 0.6.1 removes the remaining CPU hotspots in the heat/direction path.
+
+## 0.6.1 — vectorised log-CPM / kernel effect; the whole direction kernel on the GPU
+
+### Changed
+
+- **`log_cpm` vectorised and copy-lean**: only the requested gene rows are
+  converted to float64 (the full counts matrix is no longer densified), the
+  log1p(CPM) transform is done in place, and the per-gene standard deviations
+  are accumulated in row blocks instead of a second full-size temporary.
+  New `return_L=False` option lets callers that only need ``mu``/``sd``
+  (e.g. `hk_manifold_alignment`) avoid retaining the large matrix.
+- **`kernel_effect` / knock-out assignment vectorised**: the per-gene distance
+  overwrite is done with a mask/values pair instead of nested Python indexing,
+  and the effect loop only touches the genes of each knockout set, keeping an
+  all-gene screen at O(n_genes²) rather than O(n_genes³).
+- **The entire direction kernel now runs on the GPU**: log1p(CPM), optional
+  library-size regression, Pearson correlation, heat kernel and kernel effect
+  all stay in torch.float64 on the device; only the final score matrix is
+  copied back (NumPy fallback if CUDA is unavailable). This removes the
+  correlation-matrix round trip that previously dominated `knockout_direction`.
+
+### Measured on the real GSE120064 matrix (7,627 genes × 10,741 cells, 10 nets)
+
+| stage | 0.5.0 | 0.6.0 | 0.6.1 |
+|:--|--:|--:|--:|
+| PC exact (10 nets) | 33.2 s | 7.5 s | 4.3 s |
+| heat-kernel alignment, all knockouts | 2.2–3.4 s | 3.4 s | 2.0 s |
+| direction kernel, all knockouts | 9.1 s | 6.5 s | 3.1 s |
+
+(PC exact varies with host CPU load; the 0.6.1 run was on a quieter host.)
 
 ## 0.6.0 — GPU pcNet/direction, locfdr null, prior networks, memory check
 

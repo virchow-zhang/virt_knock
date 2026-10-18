@@ -3,7 +3,7 @@
 - device: `cuda` (Tesla V100-SXM2-16GB)
 - torch: 2.6.0+cu118, CUDA: 11.8
 - platform: Windows-10-10.0.26300-SP0
-- generated: 2026-10-18 16:24:38
+- generated: 2026-10-18 17:04:57
 - networks: 10 x 500 cells, n_comp=3, q=0.9, td_k=3
 
 ## Dense matmul core
@@ -14,7 +14,7 @@
 
 | genes | cells | PC exact | PC randomized | CP | heat kernel | hk all KOs | direction |
 |--:|--:|--:|--:|--:|--:|--:|--:|
-| 7627 | 11492 | 7.5 s | 2.4 min | 3.4 s | 2.6 s | 3.4 s | 6.5 s |
+| 7627 | 11492 | 4.3 s | 1.5 min | 2.4 s | 2.4 s | 2.0 s | 3.1 s |
 
 ## End-to-end
 

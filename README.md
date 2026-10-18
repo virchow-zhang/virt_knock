@@ -7,18 +7,25 @@
 
 GPU-accelerated implementation of the **scTenifoldKnk** algorithm (Osorio et al., *Patterns*, 2022) for predicting gene function via single-cell gene regulatory network perturbation.
 
-> **v0.6.0 — GPU end-to-end**: exact `pcNet` and the direction correlation matrix now run on the GPU (float64), plus a faithful `locfdr` empirical null, prior-network support and the `checkMemory` estimate. Everything from 0.5 (exact PC networks, CP tensor decomposition, direction, heat-kernel alignment, perturbation maps) remains.
+> **v0.6.1 — all-GPU direction path**: `log_cpm` and `kernel_effect` are vectorised/copy-lean, and the whole direction kernel (log-CPM → optional depth regression → correlation → heat kernel → effect) stays in float64 on the GPU. Everything from 0.6.0 and 0.5 remains.
 > GPU acceleration for PC network construction, CP-ALS, manifold alignment, the heat kernel and the direction kernel. Scales to large scRNA-seq matrices on a single GPU (CPU fallback).
 
 ---
 
-## What is new in 0.6.0 (CPU bottlenecks removed, final parity gaps closed)
+## What is new in 0.6.1 (last CPU hotspots removed)
 
-- **Exact `pcNet` on the GPU.** The secular-equation solve, the `WᵀZ` coefficient product and the type-7 quantile filter now run in torch.float64 on CUDA (NumPy fallback, automatic fallback on any CUDA failure). At 7,627 genes × 500 cells this cuts one network from ~3.3 s (CPU, idle) to ~0.4 s; parity with the NumPy/R path is ~5e-15.
-- **Direction kernel on the GPU.** The gene-gene Pearson correlation matrix is computed with chunked torch.float64 on CUDA, removing the last CPU-bound stage of the transcriptome-wide workflow (see the V100 section for measured numbers).
-- **Faithful `locfdr` empirical null.** `empirical.py` ports `locfdr` 1.1-8's `locmle` and the `mlest` two-stage routine used by `scTenifoldKnk(dr_empiricalNull = TRUE)`; Python-vs-R differences are delta 6.7e-16, sigma 3.3e-16, p 2.8e-16. `--empirical-null` now uses it (`empirical_null="robust"` keeps the old median/MAD version).
-- **Prior gene regulatory networks** (`--prior-network` file with regulators/targets): prior edges keep their weight through the quantile filter, duplicates are weighted by multiplicity, unknown genes are ignored — matching `pcNet(priorNetwork=...)` 1.4.3. Works with both PC solvers and the batch script.
+- **Vectorised, copy-lean `log_cpm`**: only the requested gene rows are densified, the log1p(CPM) transform is in place, standard deviations are accumulated in blocks, and `return_L=False` avoids retaining the large matrix for callers that only need `mu`/`sd`.
+- **Vectorised kernel effect and knock-out overwrite**: the per-gene distance assignment uses a mask/values pair, and the effect loop only touches each knockout's genes (O(n_genes²) for all-gene screens, not O(n_genes³)).
+- **The entire direction kernel now runs on the GPU**: 8,000 genes 9.6 s (0.6.0) → **3.9 s**; 7,627-gene real matrix 6.5 s → **3.1 s**. `hk_manifold_alignment` for all 7,627 knockouts: 3.4 s → **2.0 s**.
+- Version 0.6.1; no API changes.
+
+## What is new in 0.6.0 (GPU pcNet, locfdr null, prior networks, memory check)
+
+- **Exact `pcNet` on the GPU.** The secular-equation solve, the `WᵀZ` coefficient product and the type-7 quantile filter run in torch.float64 on CUDA (NumPy fallback, automatic fallback on any CUDA failure). One network at 7,627 genes × 500 cells: ~0.36 s; parity with the NumPy/R path ~5e-15.
+- **Faithful `locfdr` empirical null.** `empirical.py` ports `locfdr` 1.1-8's `locmle` and the `mlest` two-stage routine used by `scTenifoldKnk(dr_empiricalNull = TRUE)`; Python-vs-R differences are delta 6.7e-16, sigma 3.3e-16, p 2.8e-16. `--empirical-null` uses it (`empirical_null="robust"` keeps the median/MAD version).
+- **Prior gene regulatory networks** (`--prior-network`, regulators/targets): prior edges keep their weight through the quantile filter, duplicates are weighted by multiplicity, unknown genes are ignored — matching `pcNet(priorNetwork=...)` 1.4.3, with both PC solvers and the batch script.
 - **Memory estimate** (`check_memory`, `--no-memory-check`): port of `scTenifoldNet::checkMemory`'s calibrated model; the pipeline warns after QC when the estimated tensor memory exceeds the available host memory.
+- **Heat-kernel reconstruction and direction correlation on the GPU** (0.6.0 baseline; 0.6.1 extends it to the whole direction chain).
 - CP tensor decomposition still uses random initialization **as R does**; it is deterministic given `--seed` but cannot be bit-identical to an R run (inherent to CP-ALS).
 - **Benchmark script** for CPU/GPU: `benchmark/bench_v100.py`.
 
@@ -69,31 +76,30 @@ Measured with `benchmark/bench_v100.py` on a **Tesla V100-SXM2-16GB** (PyTorch 2
 
 | genes | PC exact (10 nets) | PC randomized | CP | heat kernel | hk all KOs | direction kernel |
 |--:|--:|--:|--:|--:|--:|--:|
-| 1,000 | 2.3 s | 14.8 s | 116 ms | 31 ms | 0.71 s | 0.72 s |
-| 3,000 | 3.9 s | 42.4 s | 0.35 s | 0.23 s | 1.9 s | 2.3 s |
-| 5,000 | 4.6 s | 64.6 s | 0.85 s | 0.86 s | 2.7 s | 3.9 s |
-| 8,000 | 16.5 s | 2.8 min | 2.9 s | 2.8 s | 6.7 s | 9.6 s |
+| 1,000 | 1.2 s | 10.2 s | 54 ms | 24 ms | 0.27 s | 0.14 s |
+| 3,000 | 1.5 s | 30.8 s | 0.29 s | 0.24 s | 0.96 s | 0.69 s |
+| 5,000 | 2.8 s | 53.6 s | 0.81 s | 0.88 s | 1.7 s | 1.5 s |
+| 8,000 | 4.8 s | 1.7 min | 2.8 s | 2.5 s | 4.0 s | 3.9 s |
 
 - **Dense matmul core** (832 × 42,507 @ 42,507 × 7,901, float32): **14.0 TFLOPS**, 40 ms/op.
-- **Exact PC solver now runs its secular solve, coefficient product and quantile filter on the GPU** (torch.float64); the remaining time is dominated by the host↔device transfer of the gene×gene matrix. Per-network cost dropped from ~3.3 s (0.5, CPU) to ~0.4 s (isolated) — the table was taken while the host CPU was heavily loaded by a cloud-sync process, so its 8,000-gene exact row (16.5 s) is conservative.
-- **The exact solver is ~14× faster than the old randomized approximation at 5,000 genes** (and far more faithful to R; on real data their networks correlate only 0.60).
-- **Direction kernel on the GPU**: the correlation matmul moved to CUDA (6.8× on the correlation stage; end-to-end direction 9–14 s → 6–10 s at 7,600–8,000 genes), and the heat-kernel reconstruction also runs on the GPU now.
-- **Heat-kernel route**: one `eigh` + one product gives the perturbation distances of *every* gene as a knockout — 2.7 s for all 5,000 knockouts at 5,000 genes.
-- **End to end** (1,000 genes, 10 networks): single knockout 3.6 s (manifold) / 4.2 s (heat); transcriptome-wide 100 knockouts 3.2 s (network construction included each run; reuse `prepare()` to avoid rebuilding).
+- **Exact PC solver on the GPU**: the secular solve, coefficient product and quantile filter run in torch.float64 on CUDA; per network 0.36 s at 7,627 genes. It is ~19× faster than the old randomized approximation at 5,000 genes and far more faithful to R (on real data their networks correlate only 0.60).
+- **Direction kernel entirely on the GPU** (0.6.1): log1p(CPM), optional library-size regression, correlation, heat kernel and kernel effect stay in float64 on device; only the score matrix is copied back. 8,000 genes: 9.6 s (0.6.0) → **3.9 s**; at 1,000 genes 0.14 s.
+- **Heat-kernel route**: one `eigh` + one product gives the perturbation distances of *every* gene as a knockout — 1.7 s for all 5,000 knockouts at 5,000 genes.
+- **End to end** (1,000 genes, 10 networks): single knockout 1.7 s (manifold) / 1.9 s (heat); transcriptome-wide 100 knockouts 1.9 s (network construction included each run; reuse `prepare()` to avoid rebuilding).
 
 ### Real-data benchmark (mouse TAC scRNA-seq)
 
-`GSE120064` TAC raw UMI matrix (36,950 genes × 11,492 cells); after `run_qc` (library size, outlier, detection-rate filters) **7,627 genes × 10,741 cells** remain. The matrix was copied read-only into `_realdata/` for the run (the original file was not modified). Ten bootstrap networks of 500 cells, q=0.9, td_k=3 (host CPU under load during this run):
+`GSE120064` TAC raw UMI matrix (36,950 genes × 11,492 cells); after `run_qc` (library size, outlier, detection-rate filters) **7,627 genes × 10,741 cells** remain. The matrix was copied read-only into `_realdata/` for the run (the original file was not modified). Ten bootstrap networks of 500 cells, q=0.9, td_k=3:
 
 | stage | time |
 |:--|--:|
-| QC + CPM | 11.3 s |
-| PC exact (10 nets) | 7.5 s (0.75 s/net) |
-| PC randomized (10 nets) | 142 s (14.2 s/net) |
-| CP tensor (fit 0.31, 8 iterations) | 3.4 s |
-| heat kernel (7,627²) | 2.6 s |
-| heat-kernel manifold alignment, all 7,627 knockouts | 3.4 s |
-| direction kernel, all 7,627 knockouts | 6.5 s |
+| QC + CPM | 5.8 s |
+| PC exact (10 nets) | 4.3 s (0.43 s/net) |
+| PC randomized (10 nets) | 90.3 s (9.0 s/net) |
+| CP tensor (fit 0.31, 8 iterations) | 2.4 s |
+| heat kernel (7,627²) | 2.4 s |
+| heat-kernel manifold alignment, all 7,627 knockouts | 2.0 s |
+| direction kernel, all 7,627 knockouts | 3.1 s |
 
 **The exact and randomized PC networks correlate only 0.60 on this real matrix** (0.93 on synthetic data): the old randomized approximation can materially change the network, which is why exact `pcNet` is the default now. Results: [`benchmark/results_v100_real_cardio_optimized.md`](benchmark/results_v100_real_cardio_optimized.md) / [`.json`](benchmark/results_v100_real_cardio_optimized.json).
 
