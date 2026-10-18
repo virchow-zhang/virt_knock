@@ -6,6 +6,8 @@ predicted direction columns, heat manifold alignment and transcriptome-wide
 perturbation.
 """
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -137,8 +139,10 @@ def test_empirical_null_gives_finite_p_values():
     rng = np.random.default_rng(0)
     d = np.abs(rng.normal(0.2, 0.1, size=200))
     d[0] = 5.0
+    genes = [f"g{i}" for i in range(d.size)]
     res = differential_regulation_from_distances(
-        d, ko_genes=["g0"], noise_level=0.0, empirical_null=True)
+        d, gene_names=genes, ko_genes=["g0"], noise_level=0.0,
+        empirical_null=True)
     assert np.all(np.isfinite(res["p-value"]))
 
 
@@ -220,3 +224,88 @@ def test_unknown_target_gene_raises():
     )
     with pytest.raises(ValueError, match="not present in the WT network"):
         sc.run_transcriptome_wide(target_genes=["notAGene"])
+
+
+# ─── scTenifoldKnk 2.0 parity details ───────────────────────────────────────
+
+def test_differential_regulation_ko_genes_validation():
+    genes = [f"g{i}" for i in range(4)]
+    d = np.array([5.0, 0.5, 0.2, 0.1])
+    # R excludes no gene when gKO is NULL
+    default = differential_regulation_from_distances(d, gene_names=genes)
+    no_ko = differential_regulation_from_distances(
+        d, gene_names=genes, ko_genes=[])
+    np.testing.assert_allclose(default["FC"], no_ko["FC"])
+    expected_e = np.mean(d ** 2)
+    np.testing.assert_allclose(no_ko["FC"].to_numpy(), d ** 2 / expected_e)
+    # a string is one gene (R accepts a character vector), duplicates removed
+    single = differential_regulation_from_distances(
+        d, gene_names=genes, ko_genes="g0")
+    dup = differential_regulation_from_distances(
+        d, gene_names=genes, ko_genes=["g0", "g0"])
+    np.testing.assert_allclose(single["FC"], dup["FC"])
+    # unknown genes raise, as R dRegulation does
+    with pytest.raises(ValueError, match="not present"):
+        differential_regulation_from_distances(
+            d, gene_names=genes, ko_genes=["notAGene"])
+
+
+def test_duplicate_ko_genes_are_uniqued_in_the_pipeline():
+    data = simulate_modules()
+    sc = scTenifoldKnkCUDA(
+        data, ["g1", "g1"], n_nets=2, n_samp_cells=150, q=0.9, cpm=False,
+        random_state=0, qc_kws=QC_KWS,
+    )
+    assert sc.ko_genes == ["g1"]
+    sc.prepare()
+    assert sc.wt_tensor is not None
+
+
+def test_constant_distances_follow_the_r_degenerate_path():
+    from virt_knock.core import _boxcox_transform
+    d = np.full(5, 0.5)
+    np.testing.assert_allclose(_boxcox_transform(d), d ** 2)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        res = differential_regulation_from_distances(
+            d, gene_names=[f"g{i}" for i in range(5)], ko_genes=["g0"],
+            noise_level=0.0)
+    assert np.isnan(res["Z"]).all()
+
+
+def test_qc_filters_cells_by_mitochondrial_fraction():
+    from virt_knock.core import run_qc
+    counts = pd.DataFrame(
+        [[1, 1, 1, 90], [5, 5, 5, 5], [5, 5, 5, 5]],
+        index=["mt-Co1", "g2", "g3"],
+        columns=["c1", "c2", "c3", "c4"],
+    )
+    out = run_qc(
+        counts, min_lib_size=0, remove_outlier_cells=False, max_mt_ratio=0.1,
+        min_percent=0.0, min_exp_avg=0.0, min_exp_sum=0.0,
+    )
+    assert "c4" not in out.columns
+    assert list(out.columns) == ["c1", "c2", "c3"]
+
+
+def test_pipeline_exact_pc_and_cp_tensor():
+    data = simulate_modules(n_genes=24, n_cells=150)
+    sc = scTenifoldKnkCUDA(
+        data, "g1", n_nets=2, n_samp_cells=100, q=0.9, cpm=True,
+        pc_method="exact", td_method="cp", td_k=2, td_max_iter=200,
+        ma_method="heat", random_state=0, qc_kws=QC_KWS,
+    )
+    res = sc.run()
+    assert len(res) > 0
+    assert np.isfinite(sc.wt_tensor.to_numpy()).all()
+    # CP reconstruction is rounded to td_n_decimal
+    vals = sc.wt_tensor.to_numpy().ravel()
+    np.testing.assert_allclose(vals, np.round(vals, 3), atol=1e-9)
+
+
+def test_version_and_public_exports():
+    import virt_knock
+    assert virt_knock.__version__ == "0.5.0"
+    for name in ("pc_network_exact", "tensor_decompose_cp", "heat_kernel",
+                 "perturbation_map", "scTenifoldKnkCUDA"):
+        assert hasattr(virt_knock, name)

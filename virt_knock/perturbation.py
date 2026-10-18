@@ -690,6 +690,8 @@ class TranscriptomeWideResult:
         P = _signed_profiles(D, S)
         row = pd.Series(P[row_positions[gene]], index=D.columns)
         if genes is not None:
+            if isinstance(genes, str):
+                genes = [genes]
             row = row.reindex(list(genes))
         return row
 

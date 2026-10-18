@@ -41,7 +41,10 @@ try:
 except ImportError:
     _HAS_TQDM = False
 
-warnings.filterwarnings("ignore")
+# Numerical libraries routinely emit RuntimeWarnings on degenerate inputs
+# (zero variance, empty matrices); keep those quiet but never mute the
+# UserWarnings that flag real analysis problems (e.g. all-noise p-values).
+warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 # ─── Global defaults ─────────────────────────────────────────────────────────
 
@@ -69,15 +72,21 @@ def _tlog(msg: str):
 
 
 def cal_fdr(p_vals: np.ndarray) -> np.ndarray:
-    """Benjamini-Hochberg FDR adjustment."""
+    """Benjamini-Hochberg FDR adjustment (NA values pass through, as R)."""
     p_vals = np.asarray(p_vals, dtype=float)
-    order = np.argsort(p_vals)
-    ranked = p_vals[order]
+    out = np.full(p_vals.shape, np.nan, dtype=float)
+    finite = np.isfinite(p_vals)
+    if not finite.any():
+        return out
+    p_finite = p_vals[finite]
+    order = np.argsort(p_finite)
+    ranked = p_finite[order]
     adjusted = ranked * len(ranked) / np.arange(1, len(ranked) + 1)
     adjusted = np.minimum.accumulate(adjusted[::-1])[::-1]
     adjusted[adjusted > 1] = 1
-    out = np.empty_like(adjusted)
-    out[order] = adjusted
+    restored = np.empty_like(adjusted)
+    restored[order] = adjusted
+    out[finite] = restored
     return out
 
 
@@ -87,11 +96,15 @@ def run_qc(
     df: pd.DataFrame,
     min_lib_size: float = 1000,
     remove_outlier_cells: bool = True,
+    max_mt_ratio: float = 0.1,
     min_percent: float = 0.05,
     min_exp_avg: float = 0.05,
     min_exp_sum: float = 25,
 ) -> pd.DataFrame:
     """Filter genes and cells by standard single-cell QC metrics.
+
+    Follows ``scTenifoldNet::scQC``: library size, outlier cells (1.5 x IQR),
+    mitochondrial-read ratio, detection rate, then low-expression genes.
 
     Parameters
     ----------
@@ -101,6 +114,10 @@ def run_qc(
         Minimum library size per cell.
     remove_outlier_cells : bool
         Remove cells whose library size falls outside 1.5 × IQR.
+    max_mt_ratio : float or None
+        Maximum fraction of mitochondrial reads per cell (genes whose symbol
+        starts with ``MT-``, case-insensitive).  None disables the filter.
+        A warning is printed when the matrix has no mitochondrial genes.
     min_percent : float
         Keep genes expressed in at least this fraction of cells.
     min_exp_avg : float
@@ -129,6 +146,19 @@ def run_qc(
         mask = (lib_size >= q1 - 1.5 * iqr) & (lib_size <= q3 + 1.5 * iqr)
         X = X.loc[:, mask]
         print(f"  Outlier cells removed: {before - X.shape[1]}")
+
+    if max_mt_ratio is not None:
+        mt_mask = X.index.astype(str).str.upper().str.startswith("MT-")
+        if mt_mask.any():
+            lib_size = X.sum(axis=0)
+            mt_rate = X.loc[mt_mask].sum(axis=0) / lib_size
+            before = X.shape[1]
+            X = X.loc[:, mt_rate < max_mt_ratio]
+            print(f"  Cells removed (MT ratio >= {max_mt_ratio}): "
+                  f"{before - X.shape[1]}")
+        else:
+            print("  Note: no mitochondrial genes (MT-*) found; apoptosis "
+                  "contamination cannot be filtered.")
 
     before = X.shape[0]
     X = X[(X != 0).mean(axis=1) > min_percent]
@@ -254,13 +284,14 @@ def _make_one_pc_network(
     if symmetric:
         A_np = (A_np + A_np.T) / 2
 
-    abs_A = np.abs(A_np)
     if scale_scores:
-        vmax = np.max(abs_A)
+        vmax = np.max(np.abs(A_np))
         if vmax > 0:
             A_np = A_np / vmax
 
-    A_np[abs_A < np.quantile(abs_A, q)] = 0
+    # R pcNet treats q <= 0 or q >= 1 as "do not filter"
+    if 0 < q < 1:
+        A_np[np.abs(A_np) < np.quantile(np.abs(A_np), q)] = 0
     np.fill_diagonal(A_np, 0)
 
     return A_np
@@ -276,6 +307,7 @@ def build_pc_networks(
     scale_scores: bool = True,
     random_state: int = DEFAULT_RANDOM_SEED,
     replace: bool = True,
+    method: str = "exact",
     verbose: bool = True,
 ) -> List[np.ndarray]:
     """Build multiple PC networks with cell subsampling (bootstrap).
@@ -286,7 +318,7 @@ def build_pc_networks(
     Parameters
     ----------
     data_df : pd.DataFrame
-        genes × cells expression matrix (post-QC).
+        genes × cells expression matrix (post-QC, CPM-normalized).
     n_nets : int
         Number of bootstrap networks.
     n_samp_cells : int or None
@@ -294,7 +326,7 @@ def build_pc_networks(
     n_comp : int
         PC components per gene regression.
     q : float
-        Quantile threshold for edge pruning.
+        Quantile threshold for edge pruning (0 or 1 disables filtering).
     symmetric : bool
         Force symmetric adjacency.
     scale_scores : bool
@@ -303,6 +335,10 @@ def build_pc_networks(
         Seed for reproducibility.
     replace : bool
         Sample cells with replacement.
+    method : {"exact", "randomized"}
+        ``"exact"`` (default) ports ``scTenifoldNet::pcNet`` 1.4.3 (per-gene
+        PCR solved exactly from the Gram eigendecomposition); ``"randomized"``
+        uses the faster randomized-SVD approximation of < 0.4.
     verbose : bool
         Print progress.
 
@@ -311,6 +347,8 @@ def build_pc_networks(
     list of np.ndarray
         Each element is a (n_genes, n_genes) adjacency matrix.
     """
+    if method not in ("exact", "randomized"):
+        raise ValueError("'method' must be 'exact' or 'randomized'")
     gene_names = data_df.index.to_numpy()
     n_genes, n_cells = data_df.shape
     rng = np.random.default_rng(random_state)
@@ -335,13 +373,23 @@ def build_pc_networks(
         else:
             sample = rng.choice(n_cells, n_samp_cells, replace=replace)
 
-        data_sub = data_df.iloc[:, sample].values.astype(np.float32)
-        net = _make_one_pc_network(
-            data_sub, gene_names,
-            n_comp=n_comp, q=q,
-            scale_scores=scale_scores, symmetric=symmetric,
-            random_state=random_state + net_i,
-        )
+        data_sub = data_df.iloc[:, sample].values
+        if method == "exact":
+            from .pcnet import pc_network_exact
+
+            net = pc_network_exact(
+                data_sub,
+                n_comp=n_comp, q=q,
+                scale_scores=scale_scores, symmetric=symmetric,
+                gene_names=gene_names,
+            )
+        else:
+            net = _make_one_pc_network(
+                data_sub.astype(np.float32), gene_names,
+                n_comp=n_comp, q=q,
+                scale_scores=scale_scores, symmetric=symmetric,
+                random_state=random_state + net_i,
+            )
         networks.append(net)
         nnz = np.count_nonzero(net)
         elapsed = time.perf_counter() - t0
@@ -440,11 +488,11 @@ def manifold_alignment(
     if not shared:
         raise ValueError("No shared genes between WT and KO tensors")
 
-    X = X_df.loc[shared, shared].values.astype(np.float32)
-    Y = Y_df.loc[shared, shared].values.astype(np.float32)
+    X = X_df.loc[shared, shared].values.astype(np.float64)
+    Y = Y_df.loc[shared, shared].values.astype(np.float64)
     n = len(shared)
 
-    L = np.eye(n, dtype=np.float32)
+    L = np.eye(n, dtype=np.float64)
     w_X, w_Y = X + 1, Y + 1
     w_XY = L * (0.9 * (np.sum(w_X) + np.sum(w_Y)) / (2 * n))
 
@@ -488,6 +536,12 @@ def _boxcox_transform(d_metric: np.ndarray) -> np.ndarray:
       series of ``log(y)`` used when ``|lambda| <= 1/50``;
     * the raw power transform of the R package is then applied:
       ``1 / d ** lambda`` when ``lambda < 0`` and ``d ** lambda`` otherwise.
+
+    Degenerate input: constant distances give a zero residual sum of squares
+    for every lambda, so R's profile log-likelihood is ``Inf`` everywhere and
+    ``which.max`` picks the first grid value (lambda = -2).  That yields
+    ``nD = d ** 2`` here as well (and a NaN Z-score downstream, as R's
+    ``scale()``).
     """
     x = np.asarray(d_metric, dtype=float)
     if x.size < 2 or not np.all(np.isfinite(x)) or np.any(x <= 0):
@@ -515,8 +569,13 @@ def _boxcox_transform(d_metric: np.ndarray) -> np.ndarray:
             if not np.all(np.isfinite(yt)):
                 continue
             rss = float(np.sum((yt - yt.mean()) ** 2))
-            if not np.isfinite(rss) or rss <= 0:
+            if not np.isfinite(rss):
                 continue
+            if rss <= 0:
+                # Constant distances: R's log-likelihood is Inf for every
+                # lambda and which.max() keeps the first grid value (-2).
+                best_lambda = float(lam)
+                break
             ll = -0.5 * n * np.log(rss)
             if ll > best_ll:
                 best_ll = ll
@@ -599,10 +658,11 @@ def _dr_statistics(
             "compute the expectation"
         )
 
-    # Box-Cox transformation and Z-scores (sample sd, as R's scale())
+    # Box-Cox transformation and Z-scores (sample sd, as R's scale()).
+    # R's scale() returns NaN when the transformed distances are constant.
     nD = _boxcox_transform(d_metric)
     sd = float(np.std(nD, ddof=1)) if nD.size > 1 else 0.0
-    Z = (nD - nD.mean()) / sd if sd > 0 else np.zeros_like(nD)
+    Z = (nD - nD.mean()) / sd if sd > 0 else np.full(nD.shape, np.nan)
 
     # The knocked-out genes are perturbed by construction; their large
     # distances would inflate the expectation and hide the other genes
@@ -655,10 +715,39 @@ def _dr_statistics(
     return out
 
 
+def _resolve_ko_genes(
+    ko_genes,
+    gene_names: Sequence[str],
+) -> np.ndarray:
+    """Boolean mask of knocked-out genes for the FC expectation.
+
+    ``ko_genes`` (a string or a sequence) is validated against the genes and
+    de-duplicated, as ``scTenifoldKnk`` does with ``gKO <- unique(gKO)``.
+    ``None`` means the knocked-out genes are unknown, so no gene is excluded
+    (R's ``dRegulation(ma)`` with ``gKO = NULL``).
+    """
+    gene_names = list(gene_names)
+    n = len(gene_names)
+    if ko_genes is None:
+        return np.zeros(n, dtype=bool)
+    if isinstance(ko_genes, str):
+        ko_genes = [ko_genes]
+    ko_genes = list(dict.fromkeys(ko_genes))
+    gene_set = set(gene_names)
+    missing = [g for g in ko_genes if g not in gene_set]
+    if missing:
+        raise ValueError(
+            "The following genes are not present in the data: "
+            + ", ".join(str(g) for g in missing)
+        )
+    ko_set = set(ko_genes)
+    return np.array([g in ko_set for g in gene_names])
+
+
 def differential_regulation(
     ma_df: pd.DataFrame,
-    n_ko_genes: int = 1,
-    ko_genes: Optional[List[str]] = None,
+    n_ko_genes: Optional[int] = None,
+    ko_genes: Optional[Union[str, List[str]]] = None,
     noise_level: Optional[float] = None,
     empirical_null: bool = False,
     direction: Optional[Sequence[float]] = None,
@@ -669,12 +758,15 @@ def differential_regulation(
     ----------
     ma_df : pd.DataFrame
         Output of :func:`manifold_alignment`.
-    n_ko_genes : int
-        Number of knocked-out genes (fallback rank-based exclusion when
-        ``ko_genes`` is not given).
-    ko_genes : list of str or None
-        Names of knocked-out genes.  When provided, these genes are
-        excluded from the FC baseline by identity (not rank).
+    n_ko_genes : int, optional
+        Deprecated rank-based fallback.  Only used when ``ko_genes`` is None
+        *and* explicitly requested; the default (None) excludes no gene, as
+        R's ``dRegulation(ma)`` with ``gKO = NULL``.
+    ko_genes : str or list of str or None
+        Names of knocked-out genes.  These genes are excluded from the FC
+        baseline by identity (not rank) and validated like R: a string is
+        accepted as one gene, duplicates are removed, and unknown genes raise
+        ``ValueError``.
     noise_level : float or None
         Distances at or below this value are treated as floating-point noise
         and get a p-value of 1.  Default: ``sqrt(eps) * max(|coordinates|)``,
@@ -698,6 +790,17 @@ def differential_regulation(
 
     if n * 2 != len(all_names):
         raise ValueError("Gene count mismatch in manifold alignment result")
+    if any(not str(g).startswith("X_") for g in all_names[:n]) or any(
+            not str(g).startswith("Y_") for g in all_names[n:]):
+        raise ValueError(
+            "Genes are not ordered as expected: X_ genes must be followed by "
+            "Y_ genes in the same order"
+        )
+    if [str(g)[2:] for g in all_names[:n]] != [str(g)[2:] for g in all_names[n:]]:
+        raise ValueError(
+            "Genes are not ordered as expected: X_ genes must be followed by "
+            "Y_ genes in the same order"
+        )
 
     values = ma_df.values
     d_metrics = np.array([
@@ -709,13 +812,13 @@ def differential_regulation(
         noise_level = (float(np.sqrt(np.finfo(float).eps) * np.max(np.abs(values)))
                        if values.size else 0.0)
 
-    if ko_genes is not None:
-        ko_set = set(ko_genes)
-        is_ko = np.array([g in ko_set for g in gene_names])
-    else:
-        sorted_idx = np.argsort(d_metrics)[::-1]
+    if ko_genes is None and n_ko_genes:
+        # Explicit legacy mode: exclude the genes with the largest distances.
+        order = np.argsort(d_metrics)[::-1]
         is_ko = np.zeros(n, dtype=bool)
-        is_ko[sorted_idx[:n_ko_genes]] = True
+        is_ko[order[:int(n_ko_genes)]] = True
+    else:
+        is_ko = _resolve_ko_genes(ko_genes, gene_names)
 
     return _dr_statistics(
         d_metrics, gene_names, is_ko,
@@ -728,7 +831,7 @@ def differential_regulation(
 def differential_regulation_from_distances(
     d_metric: Union[np.ndarray, pd.Series],
     gene_names: Optional[Sequence[str]] = None,
-    ko_genes: Optional[List[str]] = None,
+    ko_genes: Optional[Union[str, List[str]]] = None,
     noise_level: float = 0.0,
     empirical_null: bool = False,
     direction: Optional[Sequence[float]] = None,
@@ -746,8 +849,9 @@ def differential_regulation_from_distances(
     gene_names : sequence of str, optional
         Gene names, in the same order as ``d_metric``.  A
         :class:`pandas.Series` supplies them through its index when omitted.
-    ko_genes : list of str, optional
-        Knocked-out genes, excluded from the FC expectation.
+    ko_genes : str or list of str, optional
+        Knocked-out genes, excluded from the FC expectation and validated
+        like :func:`differential_regulation`.
     noise_level : float
         Distances at or below this value get a p-value of 1.  Default: 0.
     empirical_null : bool
@@ -770,11 +874,7 @@ def differential_regulation_from_distances(
     if len(gene_names) != d_metric.size:
         raise ValueError("'gene_names' must have one entry per distance")
 
-    if ko_genes is None:
-        is_ko = np.zeros(d_metric.size, dtype=bool)
-    else:
-        ko_set = set(ko_genes)
-        is_ko = np.array([g in ko_set for g in gene_names])
+    is_ko = _resolve_ko_genes(ko_genes, gene_names)
 
     return _dr_statistics(
         d_metric, gene_names, is_ko,
@@ -848,6 +948,19 @@ class scTenifoldKnkCUDA:
     cpm : bool
         Apply CPM normalization after QC, as in the R pipeline.  Set False
         when the input is already normalized (the pre-0.4 behaviour).
+    pc_method : {"exact", "randomized"}
+        ``"exact"`` (default) ports ``scTenifoldNet::pcNet`` 1.4.3, matching
+        the R network construction; ``"randomized"`` keeps the faster
+        randomized-SVD approximation of 0.4.
+    td_method : {"cp", "mean"}
+        ``"cp"`` (default) is the rank-``td_k`` CP decomposition used by
+        scTenifoldKnk; ``"mean"`` is the bootstrap mean (0.4 behaviour).
+    td_k : int
+        Rank of the CP decomposition (scTenifoldKnk default: 3).
+    td_max_iter, td_max_error : int, float
+        CP-ALS iteration cap and stopping tolerance (R defaults: 1000, 1e-5).
+    td_n_decimal : int
+        Decimals kept after the CP reconstruction (R default: 3).
     transcriptome_wide : bool
         Perturb every gene (or ``ko_genes``) separately instead of one
         experiment.  Used by :meth:`run` to dispatch.
@@ -874,6 +987,12 @@ class scTenifoldKnkCUDA:
         regress_lib_size: bool = False,
         empirical_null: bool = False,
         cpm: bool = True,
+        pc_method: str = "exact",
+        td_method: str = "cp",
+        td_k: int = 3,
+        td_max_iter: int = 1000,
+        td_max_error: float = 1e-5,
+        td_n_decimal: int = 3,
         transcriptome_wide: bool = False,
         random_state: int = DEFAULT_RANDOM_SEED,
         qc_kws: Optional[dict] = None,
@@ -885,6 +1004,8 @@ class scTenifoldKnkCUDA:
             self.ko_genes = [ko_genes]
         else:
             self.ko_genes = list(ko_genes)
+        # R: gKO <- unique(gKO) -- duplicate genes must not double the effect
+        self.ko_genes = list(dict.fromkeys(self.ko_genes))
         self.n_nets = n_nets
         self.n_samp_cells = n_samp_cells
         self.n_comp = n_comp
@@ -900,6 +1021,16 @@ class scTenifoldKnkCUDA:
         self.regress_lib_size = regress_lib_size
         self.empirical_null = empirical_null
         self.cpm = cpm
+        if pc_method not in ("exact", "randomized"):
+            raise ValueError("'pc_method' must be 'exact' or 'randomized'")
+        self.pc_method = pc_method
+        if td_method not in ("cp", "mean"):
+            raise ValueError("'td_method' must be 'cp' or 'mean'")
+        self.td_method = td_method
+        self.td_k = int(td_k)
+        self.td_max_iter = int(td_max_iter)
+        self.td_max_error = float(td_max_error)
+        self.td_n_decimal = int(td_n_decimal)
         self.transcriptome_wide = transcriptome_wide
         self.random_state = random_state
         self.qc_kws = qc_kws or {}
@@ -951,7 +1082,7 @@ class scTenifoldKnkCUDA:
             self.cpm_data = self.qc_counts.copy()
 
         # 3. PC networks
-        _tlog("Step 3/6: PC Network Construction (CUDA)")
+        _tlog(f"Step 3/6: PC Network Construction ({self.pc_method})")
         t0 = time.perf_counter()
         self.networks = build_pc_networks(
             self.cpm_data,
@@ -960,14 +1091,29 @@ class scTenifoldKnkCUDA:
             n_comp=self.n_comp,
             q=self.q,
             random_state=self.random_state,
+            method=self.pc_method,
         )
         _tlog(f"  -> {len(self.networks)} networks "
               f"({time.perf_counter()-t0:.1f}s)")
 
-        # 4. Tensor decomposition (bootstrap mean, see module docstring)
-        _tlog("Step 4/6: Tensor Decomposition")
+        # 4. Tensor decomposition (CP by default, as scTenifoldKnk)
+        _tlog(f"Step 4/6: Tensor Decomposition ({self.td_method})")
         t0 = time.perf_counter()
-        wt = tensor_decompose_mean(self.networks, self.qc_counts.index.to_numpy())
+        if self.td_method == "cp":
+            from .tensor import tensor_decompose_cp
+
+            wt = tensor_decompose_cp(
+                self.networks,
+                gene_names=self.qc_counts.index.to_numpy(),
+                k=self.td_k,
+                max_iter=self.td_max_iter,
+                tol=self.td_max_error,
+                n_decimal=self.td_n_decimal,
+                random_state=self.random_state,
+            )
+        else:
+            wt = tensor_decompose_mean(self.networks,
+                                       self.qc_counts.index.to_numpy())
         del self.networks
         self.networks = None
         # Enforce directionality, drop the diagonal and transpose so that rows
@@ -1015,6 +1161,30 @@ class scTenifoldKnkCUDA:
         self.prepare()
         method = self._resolve_ma_method()
         ko_sets = [list(self.ko_genes)]
+
+        # A gene without outgoing edges leaves the network unchanged, so any
+        # hits are numerical noise (R scTenifoldKnk >= 1.1.1 warns here too).
+        outgoing = (self.wt_tensor.loc[self.ko_genes].to_numpy() != 0).sum(axis=1)
+        no_edges = [g for g, n_edges in zip(self.ko_genes, outgoing)
+                    if n_edges == 0]
+        if no_edges:
+            if len(no_edges) == len(self.ko_genes):
+                warnings.warn(
+                    f"{', '.join(self.ko_genes)} "
+                    f"{'has' if len(self.ko_genes) == 1 else 'have'} no "
+                    "outgoing edges in the WT network; the knockout does not "
+                    "change the network and the differential regulation "
+                    "results reflect only numerical noise. Consider "
+                    "empirical_null=True.",
+                    UserWarning,
+                )
+            else:
+                warnings.warn(
+                    "The following genes have no outgoing edges in the WT "
+                    "network, so knocking them out has no effect: "
+                    + ", ".join(no_edges),
+                    UserWarning,
+                )
 
         # 5. Virtual knockout: zero the outgoing edges of the KO gene(s)
         _tlog(f"Step 5/6: Virtual knockout of {self.ko_genes}")

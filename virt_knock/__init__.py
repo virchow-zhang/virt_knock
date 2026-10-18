@@ -37,6 +37,8 @@ from .core import (
     differential_regulation_from_distances,
     scTenifoldKnkCUDA,
 )
+from .pcnet import pc_network_exact
+from .tensor import tensor_decompose_cp
 from .heat import (
     heat_kernel,
     hk_manifold_alignment,
@@ -54,13 +56,15 @@ from .enrichment import (
     SPECIES_PRESETS,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 __all__ = [
     # pipeline
     "run_qc",
     "cpm_normalize",
     "build_pc_networks",
+    "pc_network_exact",
     "tensor_decompose_mean",
+    "tensor_decompose_cp",
     "strict_direction",
     "virtual_knockout",
     "manifold_alignment",

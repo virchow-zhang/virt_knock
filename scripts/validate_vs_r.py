@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Cross-validate the Python ports against the scTenifoldKnk 2.0.0 R sources.
 
-The R package is loaded with ``source()`` on the reference files (no install
+The R packages are loaded with ``source()`` on the reference files (no install
 needed).  The script compares, on the same synthetic inputs:
 
+* ``pcNet`` (scTenifoldNet 1.4.3 exact PC network)
 * ``heatKernel`` / ``hkManifoldAlignment`` / ``knockoutDirection``
 * ``dRegulation`` (manifold-alignment statistics, Box-Cox grid, noise rule)
 * ``.drStatistics`` (heat-route statistics, predicted direction columns)
@@ -14,8 +15,9 @@ Usage::
     python scripts/validate_vs_r.py [--r-source DIR] [--rscript PATH]
 
 ``--r-source`` defaults to ``$SCTENIFOLDKNK_R_DIR`` or ``../_recon/scTenifoldKnk``
-relative to the repository root.  Exit status is non-zero when any comparison
-exceeds its tolerance.
+relative to the repository root; the scTenifoldNet 1.4.3 sources are expected
+as its sibling ``../scTenifoldNet``.  Exit status is non-zero when any
+comparison exceeds its tolerance.
 """
 
 import argparse
@@ -40,6 +42,7 @@ from virt_knock.heat import (  # noqa: E402
     hk_manifold_alignment,
     knockout_direction,
 )
+from virt_knock.pcnet import pc_network_exact  # noqa: E402
 from virt_knock.perturbation import perturbation_map  # noqa: E402
 
 
@@ -149,6 +152,7 @@ def main():
 
         # ── R reference values ────────────────────────────────────────────
         r_root = str(r_dir).replace("\\", "/")
+        r_net_root = str(r_dir.parent / "scTenifoldNet").replace("\\", "/")
         r_script = f"""
         suppressPackageStartupMessages(library(MASS))
         source(file.path('{r_root}', 'R', 'heatKernel.R'))
@@ -243,6 +247,34 @@ def main():
         ok &= diff_report("heat route:p.value",
                           ordered_h.loc[r_drh.index, "p-value"].to_numpy(),
                           r_drh["p.value"].to_numpy(), 1e-10)
+
+        # ── exact PC network (scTenifoldNet 1.4.3 pcNet) ─────────────────
+        if not (r_dir.parent / "scTenifoldNet" / "R" / "pcNet.R").is_file():
+            print("  SKIP pcNet (scTenifoldNet 1.4.3 sources not found)")
+        else:
+            write_matrix(tmp / "pc_counts.csv", counts, row_names=True)
+            run_r(f"""
+            source(file.path('{r_net_root}', 'R', 'pcNet.R'))
+            X <- as.matrix(read.csv('{tmp_s}/pc_counts.csv', row.names = 1,
+                                    check.names = FALSE))
+            net <- pcNet(X, nComp = 3, scaleScores = TRUE, symmetric = FALSE,
+                         q = 0.9, verbose = FALSE, nCores = 1)
+            write.csv(as.matrix(net), '{tmp_s}/r_pcnet.csv')
+            """, args.rscript)
+            pc_py = pc_network_exact(
+                counts, n_comp=3, q=0.9, scale_scores=True, symmetric=False,
+                gene_names=counts.index,
+            )
+            r_pc = pd.read_csv(tmp / "r_pcnet.csv", index_col=0)
+            common = [g for g in counts.index
+                      if g in r_pc.index and g in r_pc.columns]
+            ok &= diff_report(
+                "pcNet (exact) network",
+                pd.DataFrame(pc_py, index=counts.index, columns=counts.index)
+                .loc[common, common].to_numpy(),
+                r_pc.loc[common, common].to_numpy(),
+                1e-8,
+            )
 
         # ── perturbationMap ───────────────────────────────────────────────
         n_ko, n_gene = 15, 40

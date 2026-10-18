@@ -55,6 +55,7 @@ from virt_knock import (  # noqa: E402
     run_qc,
     scTenifoldKnkCUDA,
     strict_direction,
+    tensor_decompose_cp,
     tensor_decompose_mean,
 )
 
@@ -110,10 +111,23 @@ def parse_args():
                    help="PC components per gene regression (default: 3)")
     p.add_argument("--q-thresh", type=float, default=0.95,
                    help="Quantile threshold for edge pruning (default: 0.95)")
+    p.add_argument("--pc-method", choices=["exact", "randomized"],
+                   default="exact",
+                   help="PC network solver: exact scTenifoldNet pcNet "
+                        "(default) or randomized approximation")
+    p.add_argument("--td-method", choices=["cp", "mean"], default="cp",
+                   help="Tensor decomposition: CP (default, as scTenifoldKnk) "
+                        "or bootstrap mean")
+    p.add_argument("--td-k", type=int, default=3, help="CP rank (default: 3)")
+    p.add_argument("--td-max-iter", type=int, default=1000,
+                   help="CP-ALS maximum iterations (default: 1000)")
     p.add_argument("--ma-dim", type=int, default=2,
                    help="Manifold alignment dimension (manifold route only)")
     p.add_argument("--min-lib-size", type=float, default=1000,
                    help="Min library size per cell (default: 1000)")
+    p.add_argument("--max-mt-ratio", type=float, default=0.1,
+                   help="Max mitochondrial read fraction per cell "
+                        "(default: 0.1; -1 disables)")
     p.add_argument("--min-percent", type=float, default=0.01,
                    help="Min fraction of cells expressing a gene (default: 0.01)")
     p.add_argument("--min-exp-avg", type=float, default=0.01,
@@ -121,9 +135,10 @@ def parse_args():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--sep", default=None,
                    help="Input field separator (default: ','; tab for .tsv/.txt files)")
-    p.add_argument("--transpose", choices=["auto", "never", "always"], default="auto",
-                   help="Transpose a cells x genes input (default: auto, transpose "
-                        "when there are more columns than rows)")
+    p.add_argument("--transpose", choices=["never", "auto", "always"], default="never",
+                   help="Input orientation: 'never' (default; genes x cells), "
+                        "'always' (cells x genes), or 'auto' (transpose when there "
+                        "are more columns than rows)")
     p.add_argument("--no-resume", action="store_true",
                    help="Force re-run all TFs (ignore cached results)")
     p.add_argument("--force-wt", action="store_true",
@@ -157,8 +172,8 @@ def load_tfs_from_file(tf_path, qc_genes):
 
 
 def build_wt_network(counts, args):
-    """Build (or load) the WT network: networks -> mean -> direction -> transpose."""
-    print(f"\n[4] Building {args.n_nets} PC networks ...")
+    """Build the WT network: PC networks -> CP/mean -> direction -> transpose."""
+    print(f"\n[4] Building {args.n_nets} PC networks ({args.pc_method}) ...")
     t0 = time.perf_counter()
     networks = build_pc_networks(
         counts,
@@ -167,12 +182,22 @@ def build_wt_network(counts, args):
         n_comp=args.n_comp,
         q=args.q_thresh,
         random_state=args.seed,
+        method=args.pc_method,
     )
     print(f"    Built {len(networks)} networks in {time.perf_counter()-t0:.1f}s")
 
-    print("\n[5] Building WT tensor (bootstrap mean) ...")
+    print(f"\n[5] Building WT tensor ({args.td_method}) ...")
     t0 = time.perf_counter()
-    wt = tensor_decompose_mean(networks, counts.index.to_numpy())
+    if args.td_method == "cp":
+        wt = tensor_decompose_cp(
+            networks,
+            gene_names=counts.index.to_numpy(),
+            k=args.td_k,
+            max_iter=args.td_max_iter,
+            random_state=args.seed,
+        )
+    else:
+        wt = tensor_decompose_mean(networks, counts.index.to_numpy())
     del networks
     gc.collect()
     import torch
@@ -198,6 +223,7 @@ def main():
     print(f"  Matrix:      {args.matrix}")
     print(f"  Output:      {args.output}")
     print(f"  N nets:      {args.n_nets}")
+    print(f"  Network:     {args.pc_method} PC / {args.td_method} tensor")
     print(f"  Alignment:   {args.ma_method}")
     print(f"  Direction:   {'ON' if args.direction else 'OFF'}")
     print(f"  CPM:         {'ON' if args.cpm else 'OFF'}")
@@ -219,6 +245,8 @@ def main():
     qc_kws = {
         "min_lib_size": args.min_lib_size,
         "remove_outlier_cells": True,
+        "max_mt_ratio": (None if args.max_mt_ratio < 0
+                         else args.max_mt_ratio),
         "min_percent": args.min_percent,
         "min_exp_avg": args.min_exp_avg,
     }
@@ -250,7 +278,11 @@ def main():
         sys.exit(1)
 
     # ── 4/5. Build or load the WT network ────────────────────────────────
-    wt_path = os.path.join(args.output, "WT_tensor.csv.gz")
+    # The cache key includes the network/tensor settings so that a cache built
+    # with different options is never silently reused.
+    wt_name = (f"WT_tensor_{args.pc_method}_{args.td_method}"
+               f"_k{args.td_k}.csv.gz")
+    wt_path = os.path.join(args.output, wt_name)
     if os.path.exists(wt_path) and not args.force_wt:
         print(f"\n[4/5] WT network already cached, loading ...")
         wt = pd.read_csv(wt_path, index_col=0)
@@ -288,6 +320,9 @@ def main():
         direction_t=args.direction_t,
         regress_lib_size=args.regress_lib_size,
         cpm=args.cpm,
+        pc_method=args.pc_method,
+        td_method=args.td_method,
+        td_k=args.td_k,
         ma_dim=args.ma_dim,
         n_nets=args.n_nets,
         n_samp_cells=args.n_samp_cells,

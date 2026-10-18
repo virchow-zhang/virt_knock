@@ -30,15 +30,20 @@ def _resolve_genes(requested, index):
 def _read_signature(path, sep):
     """Read a reference signature from a two-column gene/score file."""
     frame = pd.read_csv(path, sep=sep)
-    if frame.shape[1] == 1:
-        series = pd.read_csv(path, sep=sep, index_col=0).iloc[:, 0]
-    else:
-        gene_col, score_col = frame.columns[0], frame.columns[1]
-        series = pd.Series(
-            frame[score_col].to_numpy(dtype=float),
-            index=frame[gene_col].astype(str),
+    if frame.shape[1] < 2:
+        raise ValueError(
+            "signature file must have gene names and scores (two columns); "
+            f"got {frame.shape[1]} column(s) in {path}"
         )
-    return series.dropna()
+    gene_col, score_col = frame.columns[0], frame.columns[1]
+    series = pd.Series(
+        pd.to_numeric(frame[score_col], errors="coerce").to_numpy(dtype=float),
+        index=frame[gene_col].astype(str),
+    )
+    series = series.dropna()
+    if series.empty:
+        raise ValueError(f"signature file has no numeric scores: {path}")
+    return series
 
 
 def main():
@@ -58,7 +63,8 @@ Examples:
   virt_knock -i expr.tsv --transcriptome-wide
 
   # Transcriptome-wide for selected genes, ranked against a signature
-  virt_knock -i expr.tsv --transcriptome-wide -g ETS1,FOXP3 \\
+  # (>=3 target genes: perturbation_map needs at least 3 knockout profiles)
+  virt_knock -i expr.tsv --transcriptome-wide -g ETS1,FOXP3,GATA3 \\
       --signature disease_vs_control.tsv
 
   # Multi-gene knockout, no CPM (input already normalized), enrichment
@@ -117,6 +123,19 @@ Examples:
                         help="Use all cells in each network (no cell subsampling)")
     parser.add_argument("--n-comp", type=int, default=3,
                         help="PC components per gene regression (default: 3)")
+    parser.add_argument("--pc-method", choices=["exact", "randomized"],
+                        default="exact",
+                        help="PC network solver: exact scTenifoldNet pcNet "
+                             "(default) or the faster randomized approximation")
+    parser.add_argument("--td-method", choices=["cp", "mean"], default="cp",
+                        help="Tensor decomposition: CP (default, as "
+                             "scTenifoldKnk) or bootstrap mean")
+    parser.add_argument("--td-k", type=int, default=3,
+                        help="CP rank (default: 3)")
+    parser.add_argument("--td-max-iter", type=int, default=1000,
+                        help="CP-ALS maximum iterations (default: 1000)")
+    parser.add_argument("--td-n-decimal", type=int, default=3,
+                        help="Decimals kept after CP reconstruction (default: 3)")
     parser.add_argument("--q", type=float, default=0.95,
                         help="Quantile threshold for edge pruning (default: 0.95)")
     parser.add_argument("--strict-lambda", type=float, default=0.0,
@@ -127,6 +146,9 @@ Examples:
                         help="Random seed (default: 42)")
     parser.add_argument("--min-lib-size", type=float, default=1000,
                         help="Min library size per cell (default: 1000)")
+    parser.add_argument("--max-mt-ratio", type=float, default=0.1,
+                        help="Max mitochondrial read fraction per cell "
+                             "(default: 0.1; -1 disables)")
     parser.add_argument("--min-percent", type=float, default=0.05,
                         help="Min fraction of cells expressing a gene (default: 0.05)")
     parser.add_argument("--sep", default="\t",
@@ -190,9 +212,10 @@ Examples:
     resolved, missing = _resolve_genes(requested, data.index) if requested else ([], [])
     if missing:
         print(f"  Warning: genes not found and skipped: {missing}")
-    if not args.transcriptome_wide and not resolved:
-        print("  ERROR: no valid KO genes found")
-        sys.exit(1)
+    if requested and not resolved:
+        # Never silently fall back to "all genes" in transcriptome-wide mode
+        parser.error("none of the requested genes were found in the input "
+                     f"matrix: {', '.join(missing)}")
 
     if args.signature and os.path.exists(args.signature):
         signature = _read_signature(args.signature, sep)
@@ -202,6 +225,19 @@ Examples:
         sys.exit(1)
     else:
         signature = None
+
+    if signature is not None:
+        if not args.direction:
+            parser.error(
+                "--signature needs the predicted directions; "
+                "remove --no-direction"
+            )
+        # perturbation_map needs at least 3 knockouts with a non-zero profile
+        if requested and len(resolved) < 3:
+            parser.error(
+                "--signature requires at least 3 target genes (got "
+                f"{len(resolved)}); perturbation_map needs >=3 knockouts"
+            )
 
     # Run pipeline
     sc = scTenifoldKnkCUDA(
@@ -220,11 +256,18 @@ Examples:
         regress_lib_size=args.regress_lib_size,
         empirical_null=args.empirical_null,
         cpm=args.cpm,
+        pc_method=args.pc_method,
+        td_method=args.td_method,
+        td_k=args.td_k,
+        td_max_iter=args.td_max_iter,
+        td_n_decimal=args.td_n_decimal,
         transcriptome_wide=args.transcriptome_wide,
         random_state=args.seed,
         qc_kws={
             "min_lib_size": args.min_lib_size,
             "remove_outlier_cells": True,
+            "max_mt_ratio": (None if args.max_mt_ratio < 0
+                             else args.max_mt_ratio),
             "min_percent": args.min_percent,
             "min_exp_avg": 0.05,
             "min_exp_sum": 25,
