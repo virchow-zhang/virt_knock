@@ -136,8 +136,8 @@ Examples:
                         help="CP-ALS maximum iterations (default: 1000)")
     parser.add_argument("--td-n-decimal", type=int, default=3,
                         help="Decimals kept after CP reconstruction (default: 3)")
-    parser.add_argument("--q", type=float, default=0.95,
-                        help="Quantile threshold for edge pruning (default: 0.95)")
+    parser.add_argument("--q", type=float, default=0.9,
+                        help="Quantile threshold for edge pruning (default: 0.9, R default)")
     parser.add_argument("--strict-lambda", type=float, default=0.0,
                         help="Direction pruning strength (default: 0)")
     parser.add_argument("--ma-dim", type=int, default=2,

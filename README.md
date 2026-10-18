@@ -364,7 +364,7 @@ In single-cell data, log1p(CPM) expression can still follow sequencing depth, wh
 | `--td-k` | `3` | CP rank |
 | `--td-max-iter` | `1000` | CP-ALS maximum iterations |
 | `--td-n-decimal` | `3` | Decimals kept after CP reconstruction |
-| `--q` | `0.95` | Quantile threshold for edge pruning (0/1 disables) |
+| `--q` | `0.9` | Quantile threshold for edge pruning (R default; 0/1 disables) |
 | `--strict-lambda` | `0` | Direction pruning strength (0 = off) |
 | `--ma-dim` | `2` | Manifold alignment dimension |
 | `--seed` | `42` | Random seed |

@@ -53,7 +53,7 @@ DTYPE = torch.float32
 
 # PC network parameters
 N_COMP = 3              # Principal components per gene regression
-Q_THRESH = 0.95          # Quantile threshold for edge pruning
+Q_THRESH = 0.9           # Quantile threshold for edge pruning (scTenifoldKnk default)
 R_OVERSAMPLE = 10        # Oversampling for randomized SVD
 R_SIZE = N_COMP + R_OVERSAMPLE
 BATCH_SIZE = 64          # Genes per GPU batch

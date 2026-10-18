@@ -109,8 +109,8 @@ def parse_args():
                    help="Cells per subsample; omit for all cells (default)")
     p.add_argument("--n-comp", type=int, default=3,
                    help="PC components per gene regression (default: 3)")
-    p.add_argument("--q-thresh", type=float, default=0.95,
-                   help="Quantile threshold for edge pruning (default: 0.95)")
+    p.add_argument("--q-thresh", type=float, default=0.9,
+                   help="Quantile threshold for edge pruning (default: 0.9)")
     p.add_argument("--pc-method", choices=["exact", "randomized"],
                    default="exact",
                    help="PC network solver: exact scTenifoldNet pcNet "

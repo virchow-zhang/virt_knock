@@ -50,8 +50,7 @@ algorithm; version 0.5.0 completes the scTenifoldKnk 2.0 pipeline.
 ### Changed
 
 - Defaults now match the R pipeline: `pc_method="exact"`, `td_method="cp"`,
-  CPM on, direction on, `max_mt_ratio=0.1`, `q=0.95` (R's
-  `scTenifoldKnk` default is 0.9; pass `--q 0.9` for that).
+  CPM on, direction on, `max_mt_ratio=0.1`, `q=0.9`.
 - `--all-cells` documentation fixed: it disables cell subsampling but keeps
   `-n` networks.
 
