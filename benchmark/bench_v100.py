@@ -176,14 +176,29 @@ def bench_size(args, device, n_genes, data=None):
     print(f"    QC {_fmt(t_qc)}, CPM {_fmt(t_cpm)} -> "
           f"{qc_data.shape[0]} genes x {qc_data.shape[1]} cells")
 
-    gene_names = cpm_data.index.to_numpy()
+    # Optional feature selection for large real matrices: keep the top-|V|
+    # genes after QC.  The heat/direction kernels still use the full QC matrix
+    # (their log-CPM library sizes must be computed over all genes), while the
+    # PC networks / CP tensor are built on the selected genes.
+    net_data = cpm_data
+    if args.top_genes and args.top_genes < cpm_data.shape[0]:
+        variances = cpm_data.var(axis=1)
+        top = variances.nlargest(int(args.top_genes)).index
+        net_data = cpm_data.loc[top]
+        result["top_genes"] = int(args.top_genes)
+        result["n_genes_input"] = cpm_data.shape[0]
+        print(f"    feature selection: {cpm_data.shape[0]} -> "
+              f"{net_data.shape[0]} most variable genes")
+    result["n_genes"] = net_data.shape[0]
+
+    gene_names = net_data.index.to_numpy()
     networks = None
     wt = None
 
     # PC networks, exact
     print("[2/7] PC networks (exact scTenifoldNet pcNet) ...")
     exact_nets, t_exact, mem_exact = timed(device, lambda: build_pc_networks(
-        cpm_data, n_nets=args.n_nets, n_samp_cells=args.n_samp_cells,
+        net_data, n_nets=args.n_nets, n_samp_cells=args.n_samp_cells,
         n_comp=args.n_comp, q=args.q, random_state=args.seed, method="exact",
         verbose=False,
     ))
@@ -198,7 +213,7 @@ def bench_size(args, device, n_genes, data=None):
     if not args.skip_randomized:
         print("[3/7] PC networks (randomized SVD) ...")
         rnd_nets, t_rnd, mem_rnd = timed(device, lambda: build_pc_networks(
-            cpm_data, n_nets=args.n_nets, n_samp_cells=args.n_samp_cells,
+            net_data, n_nets=args.n_nets, n_samp_cells=args.n_samp_cells,
             n_comp=args.n_comp, q=args.q, random_state=args.seed,
             method="randomized", verbose=False,
         ))
@@ -423,13 +438,16 @@ def main():
     parser.add_argument("--n-nets", type=int, default=10)
     parser.add_argument("--n-samp-cells", type=int, default=500)
     parser.add_argument("--n-comp", type=int, default=3)
-    parser.add_argument("--q", type=float, default=0.95)
+    parser.add_argument("--q", type=float, default=0.9)
     parser.add_argument("--td-k", type=int, default=3)
     parser.add_argument("--td-max-iter", type=int, default=1000)
     parser.add_argument("--heat-t", type=float, default=10.0)
     parser.add_argument("--direction-t", type=float, default=5.0)
     parser.add_argument("--min-lib-size", type=float, default=1000)
     parser.add_argument("--min-percent", type=float, default=0.05)
+    parser.add_argument("--top-genes", type=int, default=0,
+                        help="for real matrices: keep only the N most variable "
+                             "genes after QC (0 = all)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--matrix", default=None,
                         help="optional real matrix (CSV/TSV, genes x cells) "

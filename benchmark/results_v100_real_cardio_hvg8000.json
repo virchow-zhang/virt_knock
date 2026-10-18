@@ -1,0 +1,85 @@
+{
+  "info": {
+    "device": "cuda",
+    "platform": "Windows-10-10.0.26300-SP0",
+    "python": "3.11.17",
+    "torch": "2.6.0+cu118",
+    "cuda_available": true,
+    "gpu": "Tesla V100-SXM2-16GB",
+    "gpu_memory_gb": 17.048272896,
+    "gpu_capability": [
+      7,
+      0
+    ],
+    "cuda_version": "11.8"
+  },
+  "config": {
+    "device": "cuda",
+    "genes": [
+      1000,
+      3000,
+      5000
+    ],
+    "cells": 20000,
+    "n_nets": 10,
+    "n_samp_cells": 500,
+    "n_comp": 3,
+    "q": 0.9,
+    "td_k": 3,
+    "td_max_iter": 1000,
+    "heat_t": 10.0,
+    "direction_t": 5.0,
+    "min_lib_size": 1000,
+    "min_percent": 0.05,
+    "top_genes": 8000,
+    "seed": 42,
+    "matrix": "D:\\deepseek harness\\_realdata\\TAC_raw_umi_matrix.csv",
+    "sep": ",",
+    "transpose": false,
+    "skip_randomized": false,
+    "e2e": false,
+    "e2e_max_genes": 1500,
+    "output": "benchmark/results_v100_real_cardio_hvg8000"
+  },
+  "sizes": [
+    {
+      "n_genes": 7627,
+      "n_cells": 11492,
+      "qc_s": 4.6679748999886215,
+      "cpm_s": 0.35281120002036914,
+      "n_genes_qc": 7627,
+      "n_cells_qc": 10741,
+      "pc_exact_total_s": 33.17104000004474,
+      "pc_exact_per_net_s": 3.3171040000044743,
+      "pc_exact_peak_gb": 0.0754432,
+      "pc_randomized_total_s": 89.57312229997478,
+      "pc_randomized_per_net_s": 8.957312229997479,
+      "pc_randomized_peak_gb": 0.304280064,
+      "cp_s": 1.8838176999706775,
+      "cp_fit": 0.31173062324523926,
+      "cp_peak_gb": 2.569142272,
+      "td_k": 3,
+      "pc_network_correlation": 0.5992641838448296,
+      "heat_kernel_s": 4.644148499995936,
+      "heat_kernel_peak_gb": 2.336420352,
+      "hk_all_knockouts_s": 2.2229469000012614,
+      "hk_all_knockouts_peak_gb": 0.00851968,
+      "hk_distances_shape": [
+        7627,
+        7627
+      ],
+      "direction_all_knockouts_s": 9.14866589999292,
+      "direction_all_knockouts_peak_gb": 2.336420352
+    }
+  ],
+  "matmul": {
+    "seconds": 0.041732500004582104,
+    "tflops": 13.391259828350563,
+    "shape": [
+      832,
+      42507,
+      7901
+    ],
+    "dtype": "float32"
+  }
+}

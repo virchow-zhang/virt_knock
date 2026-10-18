@@ -72,6 +72,24 @@ Measured with `benchmark/bench_v100.py` on a **Tesla V100-SXM2-16GB** (PyTorch 2
 - **Heat-kernel route**: one `eigh` + one product gives the perturbation distances of *every* gene as a knockout — 2.4 s for all 5,000 knockouts at 5,000 genes.
 - **End to end** (1,000 genes, 10 networks): single knockout 2.8 s (manifold) / 3.3 s (heat); transcriptome-wide 100 knockouts 3.4 s (network construction included each run; reuse `prepare()` to avoid rebuilding).
 
+### Real-data benchmark (mouse TAC scRNA-seq)
+
+`GSE120064` TAC raw UMI matrix (36,950 genes × 11,492 cells); after `run_qc` (library size, outlier, detection-rate filters) **7,627 genes × 10,741 cells** remain. The matrix was copied read-only into `_realdata/` for the run (the original file was not modified). Ten bootstrap networks of 500 cells, q=0.9, td_k=3:
+
+| stage | time |
+|:--|--:|
+| QC + CPM | 5.1 s |
+| PC exact (10 nets) | 33.2 s (3.3 s/net) |
+| PC randomized (10 nets) | 89.6 s (9.0 s/net) |
+| CP tensor (fit 0.31, 8 iterations) | 1.9 s |
+| heat kernel (7,627²) | 4.6 s |
+| heat-kernel manifold alignment, all 7,627 knockouts | 2.2 s |
+| direction kernel, all 7,627 knockouts | 9.1 s |
+
+**The exact and randomized PC networks correlate only 0.60 on this real matrix** (0.93 on synthetic data): the old randomized approximation can materially change the network, which is why exact `pcNet` is the default now. Results: [`benchmark/results_v100_real_cardio_hvg8000.md`](benchmark/results_v100_real_cardio_hvg8000.md) / [`.json`](benchmark/results_v100_real_cardio_hvg8000.json).
+
+> **Note on this dataset:** its median mitochondrial-read fraction is ~55%, so the default `max_mt_ratio=0.1` QC keeps only 305 of 11,492 cells. The benchmark disables that filter (`max_mt_ratio=None`) to keep 10,741 cells; when running this matrix through the CLI, pass `--max-mt-ratio -1` (or a higher threshold) to match the pre-0.5 cell counts.
+
 Reproduce:
 
 ```bash
