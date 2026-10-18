@@ -38,6 +38,9 @@ from .core import (
     scTenifoldKnkCUDA,
 )
 from .pcnet import pc_network_exact
+from .prior import build_prior_matrix, read_prior_network
+from .memory import check_memory
+from .empirical import empirical_null_pvalues, fit_empirical_null
 from .tensor import tensor_decompose_cp
 from .heat import (
     heat_kernel,
@@ -56,13 +59,18 @@ from .enrichment import (
     SPECIES_PRESETS,
 )
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 __all__ = [
     # pipeline
     "run_qc",
     "cpm_normalize",
     "build_pc_networks",
     "pc_network_exact",
+    "build_prior_matrix",
+    "read_prior_network",
+    "check_memory",
+    "empirical_null_pvalues",
+    "fit_empirical_null",
     "tensor_decompose_mean",
     "tensor_decompose_cp",
     "strict_direction",

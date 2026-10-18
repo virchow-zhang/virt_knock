@@ -31,6 +31,8 @@ References
 """
 from __future__ import annotations
 
+import math
+import warnings
 from typing import Optional, Sequence
 
 import numpy as np
@@ -40,6 +42,8 @@ try:  # torch is a hard dependency of virt_knock; the fallback keeps this
     import torch  # module usable in minimal environments
 except Exception:  # pragma: no cover - defensive
     torch = None
+
+from .prior import apply_prior_filter, build_prior_matrix
 
 __all__ = ["pc_network_exact"]
 
@@ -331,7 +335,204 @@ def _secular_weights(z, d, n_comp):
     return w[:n_eig_input, :]
 
 
-# ─── Public API ─────────────────────────────────────────────────────────────
+# ─── GPU variant (torch, float64) ───────────────────────────────────────────
+
+def _secular_weights_torch(z, d, n_comp, device):
+    """Torch version of :func:`_secular_weights` (same arithmetic, on device)."""
+    eps = _DOUBLE_EPS
+    n_eig_input = z.shape[0]
+    n_genes = z.shape[1]
+
+    z = z.clone().to(device=device, dtype=torch.float64)
+    d = d.clone().to(device=device, dtype=torch.float64)
+
+    if n_eig_input < n_comp + 1:
+        n_pad = n_comp + 1 - n_eig_input
+        z = torch.cat([z, torch.zeros((n_pad, n_genes), dtype=torch.float64,
+                                      device=device)], dim=0)
+        d = torch.cat([d, torch.zeros(n_pad, dtype=torch.float64, device=device)])
+    n_eig = z.shape[0]
+
+    d0 = float(d[0])
+    tiny = np.sqrt(max(d0, _DOUBLE_XMIN)) * 1e-60
+    near_zero = z.abs() < tiny
+    if bool(near_zero.any()):
+        z = torch.where(near_zero, torch.where(z < 0, -tiny, tiny), z)
+    z2 = z * z
+
+    w = torch.zeros((n_eig, n_genes), dtype=torch.float64, device=device)
+    all_genes = torch.arange(n_genes, device=device)
+
+    for i in range(n_comp):
+        d_upper = float(d[i])
+        d_lower = float(d[i + 1])
+        gap = d_upper - d_lower
+        if not gap > 0:
+            continue
+        slice_above = slice(0, i + 1)
+        slice_below = slice(i + 1, n_eig)
+
+        midpoint = d_lower + gap / 2.0
+        near_upper = (1.0 - (z2 / (d[:, None] - midpoint)).sum(dim=0)) >= 0
+        origin = torch.where(
+            near_upper,
+            torch.full((n_genes,), d_upper, dtype=torch.float64, device=device),
+            torch.full((n_genes,), d_lower, dtype=torch.float64, device=device),
+        )
+        zeros = torch.zeros(n_genes, dtype=torch.float64, device=device)
+        pole_lower = torch.where(near_upper, torch.full_like(zeros, -gap), zeros)
+        pole_upper = torch.where(near_upper, zeros, torch.full_like(zeros, gap))
+        bracket_lo = torch.where(near_upper,
+                                 torch.full_like(zeros, -gap / 2.0), zeros)
+        bracket_hi = torch.where(near_upper, zeros,
+                                 torch.full_like(zeros, gap / 2.0))
+        tau = (bracket_lo + bracket_hi) / 2.0
+        d_minus_origin = d[:, None] - origin[None, :]
+
+        active = all_genes.clone()
+        for _ in range(300):
+            tau_a = tau[active]
+            gaps = d_minus_origin[:, active] - tau_a[None, :]
+            terms = z2[:, active] / gaps
+            slopes = terms / gaps
+
+            sum_above = terms[slice_above, :].sum(dim=0)
+            slope_above = slopes[slice_above, :].sum(dim=0)
+            sum_below = terms[slice_below, :].sum(dim=0)
+            slope_below = slopes[slice_below, :].sum(dim=0)
+            f = 1.0 - sum_above - sum_below
+
+            lo = bracket_lo[active]
+            hi = bracket_hi[active]
+            lo = torch.where(f > 0, tau_a, lo)
+            hi = torch.where(f < 0, tau_a, hi)
+            bracket_lo[active] = lo
+            bracket_hi[active] = hi
+
+            to_lower = pole_lower[active] - tau_a
+            to_upper = pole_upper[active] - tau_a
+            a_coef = f + slope_below * to_lower + slope_above * to_upper
+            b_coef = (
+                a_coef * (to_lower + to_upper)
+                - slope_below * to_lower * to_lower
+                - slope_above * to_upper * to_upper
+            )
+            c_coef = f * to_lower * to_upper
+
+            sqrt_disc = torch.sqrt(torch.clamp(
+                b_coef * b_coef - 4.0 * a_coef * c_coef, min=0.0))
+            half = (b_coef + torch.where(b_coef >= 0, sqrt_disc, -sqrt_disc)) / 2.0
+            root_1 = half / a_coef
+            root_2 = c_coef / half
+            step = torch.where(
+                torch.isnan(root_1).logical_not()
+                & (root_1 > to_lower) & (root_1 < to_upper),
+                root_1, root_2,
+            )
+            tau_new = tau_a + step
+
+            outside = torch.isnan(tau_new) | (tau_new <= lo) | (tau_new >= hi)
+            tau_new = torch.where(outside, (lo + hi) / 2.0, tau_new)
+            exact = f == 0
+            tau_new = torch.where(exact, tau_a, tau_new)
+            converged = (
+                exact
+                | (torch.abs(tau_new - tau_a) <= 4 * eps * torch.abs(tau_new))
+                | ((hi - lo) <= 4 * eps * torch.maximum(torch.abs(lo),
+                                                       torch.abs(hi)))
+            )
+            tau[active] = tau_new
+            active = active[~converged]
+            if active.numel() == 0:
+                break
+
+        mu = origin + tau
+        v = z / (d_minus_origin - tau[None, :])
+        w += v * (1.0 / (mu * (v * v).sum(dim=0)))[None, :]
+
+    return w[:n_eig_input, :]
+
+
+def _torch_quantile_linear(tensor, q):
+    """Type-7 linear quantile of a 2-D tensor (``torch.quantile`` has a size
+    limit that the gene x gene coefficient matrices exceed)."""
+    flat = tensor.reshape(-1)
+    n = int(flat.numel())
+    values = torch.sort(flat).values
+    position = float(q) * (n - 1)
+    lower = int(math.floor(position))
+    upper = min(lower + 1, n - 1)
+    fraction = position - lower
+    return values[lower] + (values[upper] - values[lower]) * fraction
+
+
+def _pc_network_exact_torch(x, gene_names, n_comp, q, scale_scores, symmetric,
+                            prior_network, used, device):
+    """Exact pcNet on the GPU (torch float64); returns a numpy network."""
+    genes, cells = x.shape
+    device = torch.device(device)
+    xt = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float64)).to(device)
+
+    first = xt[:, :1]
+    non_constant = (xt != first).any(dim=1)
+    xu = xt[non_constant]
+    n_used = int(xu.shape[0])
+    mu = xu.mean(dim=1, keepdim=True)
+    sd = torch.sqrt(((xu - mu) ** 2).sum(dim=1, keepdim=True)
+                    / max(1, cells - 1))
+    xs = ((xu - mu) / sd).T  # cells x genes
+
+    if cells <= n_used:
+        values, vectors = torch.linalg.eigh(xs @ xs.T)
+        d = values.flip(0).clamp_min(0.0)
+        z = vectors.flip(1).T @ xs
+    else:
+        values, vectors = torch.linalg.eigh(xs.T @ xs)
+        d = values.flip(0).clamp_min(0.0)
+        z = d.sqrt().unsqueeze(1) * vectors.flip(1).T
+
+    weights = _secular_weights_torch(z, d, n_comp, device)
+    n_used = int(z.shape[1])
+    network = weights.T @ z
+    diag_idx = torch.arange(n_used, device=device)
+    network[diag_idx, diag_idx] = 0.0
+
+    if symmetric:
+        network = (network + network.T) / 2.0
+
+    if scale_scores:
+        max_abs = network.abs().max()
+        if torch.isfinite(max_abs) and float(max_abs) > 0:
+            network = network / max_abs
+
+    prior_counts = None
+    if prior_network is not None:
+        prior_counts = build_prior_matrix(prior_network, gene_names, used=used)
+
+    if prior_counts is None and 0.0 < q < 1.0:
+        try:
+            threshold = _torch_quantile_linear(network.abs(), float(q))
+            network = torch.where(network.abs() < threshold,
+                                  torch.zeros((), dtype=torch.float64,
+                                              device=device), network)
+            network_np = network.detach().cpu().numpy()
+        except RuntimeError:
+            # torch.quantile/sort limits on very large tensors: filter on CPU
+            network_np = network.detach().cpu().numpy()
+            abs_network = np.abs(network_np)
+            network_np[abs_network < np.nanquantile(abs_network, q)] = 0.0
+    else:
+        network_np = network.detach().cpu().numpy()
+        if prior_counts is not None:
+            network_np = apply_prior_filter(network_np, q, prior_counts)
+
+    if n_used < genes:
+        full = np.zeros((genes, genes), dtype=np.float64)
+        used_index = np.flatnonzero(used)
+        full[np.ix_(used_index, used_index)] = network_np
+        network_np = full
+    return np.asarray(network_np, dtype=np.float64)
+
 
 def pc_network_exact(
     data,
@@ -341,6 +542,7 @@ def pc_network_exact(
     symmetric: bool = False,
     gene_names: Optional[Sequence] = None,
     device=None,
+    prior_network=None,
 ) -> np.ndarray:
     """Exact principal-component regression network (``scTenifoldNet::pcNet``).
 
@@ -373,6 +575,14 @@ def pc_network_exact(
     device : str or torch.device, optional
         Device for the Gram eigendecomposition.  ``None`` uses the module
         default (CUDA when available, otherwise CPU).
+    prior_network : DataFrame, dict or array-like, optional
+        Prior gene regulatory network: two columns (regulators, targets).
+        Edges listed here keep their regression weight when the quantile filter
+        would remove them; an edge listed several times is weighted by its
+        multiplicity.  Unknown gene names are ignored.  As in
+        scTenifoldNet 1.4.3, a prior edge (r, t) is applied at
+        ``network[r, t]``; the prior has no effect when filtering is disabled
+        (``q <= 0`` or ``q >= 1``).
 
     Returns
     -------
@@ -398,7 +608,6 @@ def pc_network_exact(
     """
     x, _names = _as_genes_by_cells(data, gene_names)
     n_genes, n_cells = x.shape
-
     try:
         n_comp = int(n_comp)
     except (TypeError, ValueError):  # pragma: no cover - defensive
@@ -423,6 +632,32 @@ def pc_network_exact(
             f"({n_used}). Got: {n_comp}"
         )
 
+    prior_counts = None
+    if prior_network is not None:
+        if _names is None:
+            raise ValueError(
+                "gene names are required when a prior network is supplied"
+            )
+        prior_counts = build_prior_matrix(prior_network, list(_names), used=used)
+
+    # CUDA path: the secular solve, coefficient product and quantile filter all
+    # run in float64 on the device; fall back to NumPy on any failure.
+    if torch is not None and torch.cuda.is_available():
+        dev = DEVICE if device is None else torch.device(device)
+        if dev.type == "cuda":
+            names = (list(_names) if _names is not None
+                     else [str(i) for i in range(n_genes)])
+            try:
+                return _pc_network_exact_torch(
+                    x, names, n_comp, q, scale_scores, symmetric,
+                    prior_network, used, dev,
+                )
+            except (RuntimeError, NotImplementedError) as exc:
+                warnings.warn(
+                    f"pcNet GPU path failed ({exc}); falling back to NumPy.",
+                    UserWarning,
+                )
+
     basis_z, basis_d = _eigen_basis(x_std, device=device)
     weights = _secular_weights(basis_z, basis_d, n_comp)
 
@@ -439,11 +674,7 @@ def pc_network_exact(
         if np.isfinite(max_abs_value) and max_abs_value > 0:
             network = network / max_abs_value
 
-    filter_edges = 0.0 < q < 1.0
-    if filter_edges:
-        abs_network = np.abs(network)
-        threshold = np.nanquantile(abs_network, q)  # R type-7 linear quantile
-        network[abs_network < threshold] = 0.0
+    network = apply_prior_filter(network, q, prior_counts)
 
     # Re-expand the network of the non-constant genes to all input genes.
     if n_used < n_genes:

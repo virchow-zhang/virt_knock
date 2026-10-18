@@ -99,8 +99,14 @@ Examples:
                              "the direction kernel (for data sets in which all "
                              "genes are predicted down)")
     parser.add_argument("--empirical-null", action="store_true",
-                        help="Use the robust empirical null for p-values "
-                             "(approximation of scTenifoldKnk's dr_empiricalNull)")
+                        help="Use the empirical null for p-values (locfdr-style "
+                             "MLE, as in scTenifoldKnk's dr_empiricalNull)")
+    parser.add_argument("--no-memory-check", dest="check_mem",
+                        action="store_false", default=True,
+                        help="Do not estimate/warn about peak memory after QC")
+    parser.add_argument("--prior-network", default=None,
+                        help="Two-column gene/network file (regulators, targets) "
+                             "whose edges keep their weight through the q filter")
     parser.add_argument("--no-cpm", dest="cpm", action="store_false",
                         default=True,
                         help="Skip CPM normalization (input already normalized)")
@@ -239,6 +245,20 @@ Examples:
                 f"{len(resolved)}); perturbation_map needs >=3 knockouts"
             )
 
+    prior_network = None
+    if args.prior_network:
+        if not os.path.exists(args.prior_network):
+            print(f"  ERROR: prior-network file not found: {args.prior_network}")
+            sys.exit(1)
+        try:
+            from .prior import read_prior_network
+
+            prior_network = read_prior_network(args.prior_network, sep=sep)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(f"  Prior network: {len(prior_network)} edges from "
+              f"{args.prior_network}")
+
     # Run pipeline
     sc = scTenifoldKnkCUDA(
         data=data,
@@ -261,6 +281,8 @@ Examples:
         td_k=args.td_k,
         td_max_iter=args.td_max_iter,
         td_n_decimal=args.td_n_decimal,
+        prior_network=prior_network,
+        check_mem=args.check_mem,
         transcriptome_wide=args.transcriptome_wide,
         random_state=args.seed,
         qc_kws={

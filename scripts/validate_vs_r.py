@@ -276,6 +276,37 @@ def main():
                 1e-8,
             )
 
+            # prior-network variant
+            prior = pd.DataFrame({
+                "regulators": [counts.index[1], counts.index[2],
+                               counts.index[2], "notAGene"],
+                "targets": [counts.index[5], counts.index[7],
+                            counts.index[7], counts.index[1]],
+            })
+            prior.to_csv(tmp / "prior.csv", index=False)
+            run_r(f"""
+            source(file.path('{r_net_root}', 'R', 'pcNet.R'))
+            X <- as.matrix(read.csv('{tmp_s}/pc_counts.csv', row.names = 1,
+                                    check.names = FALSE))
+            prior <- read.csv('{tmp_s}/prior.csv', check.names = FALSE)
+            net <- pcNet(X, nComp = 3, scaleScores = TRUE, symmetric = FALSE,
+                         q = 0.9, verbose = FALSE, nCores = 1,
+                         priorNetwork = prior)
+            write.csv(as.matrix(net), '{tmp_s}/r_pcnet_prior.csv')
+            """, args.rscript)
+            py_prior = pc_network_exact(
+                counts, n_comp=3, q=0.9, scale_scores=True, symmetric=False,
+                gene_names=counts.index, prior_network=prior,
+            )
+            r_prior = pd.read_csv(tmp / "r_pcnet_prior.csv", index_col=0)
+            ok &= diff_report(
+                "pcNet with priorNetwork",
+                pd.DataFrame(py_prior, index=counts.index,
+                             columns=counts.index).loc[common, common].to_numpy(),
+                r_prior.loc[common, common].to_numpy(),
+                1e-8,
+            )
+
         # ── perturbationMap ───────────────────────────────────────────────
         n_ko, n_gene = 15, 40
         rng2 = np.random.default_rng(3)

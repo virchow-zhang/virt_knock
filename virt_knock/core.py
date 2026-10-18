@@ -220,6 +220,7 @@ def _make_one_pc_network(
     scale_scores: bool = True,
     symmetric: bool = False,
     random_state: int = DEFAULT_RANDOM_SEED,
+    prior_network=None,
 ) -> np.ndarray:
     """Build a single PC network on GPU via batched randomized-SVD regression.
 
@@ -289,8 +290,13 @@ def _make_one_pc_network(
         if vmax > 0:
             A_np = A_np / vmax
 
-    # R pcNet treats q <= 0 or q >= 1 as "do not filter"
-    if 0 < q < 1:
+    if prior_network is not None:
+        from .prior import apply_prior_filter, build_prior_matrix
+
+        prior_counts = build_prior_matrix(prior_network, list(gene_names))
+        A_np = apply_prior_filter(A_np, q, prior_counts)
+    elif 0 < q < 1:
+        # R pcNet treats q <= 0 or q >= 1 as "do not filter"
         A_np[np.abs(A_np) < np.quantile(np.abs(A_np), q)] = 0
     np.fill_diagonal(A_np, 0)
 
@@ -308,6 +314,7 @@ def build_pc_networks(
     random_state: int = DEFAULT_RANDOM_SEED,
     replace: bool = True,
     method: str = "exact",
+    prior_network=None,
     verbose: bool = True,
 ) -> List[np.ndarray]:
     """Build multiple PC networks with cell subsampling (bootstrap).
@@ -339,6 +346,11 @@ def build_pc_networks(
         ``"exact"`` (default) ports ``scTenifoldNet::pcNet`` 1.4.3 (per-gene
         PCR solved exactly from the Gram eigendecomposition); ``"randomized"``
         uses the faster randomized-SVD approximation of < 0.4.
+    prior_network : DataFrame, dict or array-like, optional
+        Prior gene regulatory network (two columns: regulators, targets).
+        Prior edges keep their weight when the quantile filter would remove
+        them; unknown genes are ignored.  No effect when ``q`` disables
+        filtering.
     verbose : bool
         Print progress.
 
@@ -382,6 +394,7 @@ def build_pc_networks(
                 n_comp=n_comp, q=q,
                 scale_scores=scale_scores, symmetric=symmetric,
                 gene_names=gene_names,
+                prior_network=prior_network,
             )
         else:
             net = _make_one_pc_network(
@@ -389,6 +402,7 @@ def build_pc_networks(
                 n_comp=n_comp, q=q,
                 scale_scores=scale_scores, symmetric=symmetric,
                 random_state=random_state + net_i,
+                prior_network=prior_network,
             )
         networks.append(net)
         nnz = np.count_nonzero(net)
@@ -671,7 +685,24 @@ def _dr_statistics(
         FC = d_metric ** 2 / E
 
     if empirical_null:
-        p_values = _empirical_null_pvalues(Z)
+        method = (empirical_null if isinstance(empirical_null, str)
+                  else "locfdr")
+        if method == "robust":
+            p_values = _empirical_null_pvalues(Z)
+        else:
+            try:
+                from .empirical import empirical_null_pvalues
+
+                p_values = empirical_null_pvalues(Z, method=method)
+                if not np.all(np.isfinite(p_values)):
+                    raise ValueError("empirical null fit is not finite")
+            except Exception as exc:
+                warnings.warn(
+                    f"empirical null ({method}) failed ({exc}); using the "
+                    "theoretical chi-square null instead",
+                    UserWarning,
+                )
+                p_values = stats.chi2.sf(FC, df=1)
     else:
         p_values = stats.chi2.sf(FC, df=1)
 
@@ -961,6 +992,13 @@ class scTenifoldKnkCUDA:
         CP-ALS iteration cap and stopping tolerance (R defaults: 1000, 1e-5).
     td_n_decimal : int
         Decimals kept after the CP reconstruction (R default: 3).
+    prior_network : DataFrame, dict or array-like, optional
+        Prior gene regulatory network (two columns: regulators, targets), as
+        in scTenifoldKnk's ``nc_priorNetwork``.  Prior edges keep their
+        regression weight when the quantile filter would remove them.
+    check_mem : bool
+        Estimate peak memory after QC and warn when it exceeds the memory
+        currently available (port of ``scTenifoldNet::checkMemory``).
     transcriptome_wide : bool
         Perturb every gene (or ``ko_genes``) separately instead of one
         experiment.  Used by :meth:`run` to dispatch.
@@ -993,6 +1031,8 @@ class scTenifoldKnkCUDA:
         td_max_iter: int = 1000,
         td_max_error: float = 1e-5,
         td_n_decimal: int = 3,
+        prior_network=None,
+        check_mem: bool = True,
         transcriptome_wide: bool = False,
         random_state: int = DEFAULT_RANDOM_SEED,
         qc_kws: Optional[dict] = None,
@@ -1031,6 +1071,8 @@ class scTenifoldKnkCUDA:
         self.td_max_iter = int(td_max_iter)
         self.td_max_error = float(td_max_error)
         self.td_n_decimal = int(td_n_decimal)
+        self.prior_network = prior_network
+        self.check_mem = bool(check_mem)
         self.transcriptome_wide = transcriptome_wide
         self.random_state = random_state
         self.qc_kws = qc_kws or {}
@@ -1074,6 +1116,15 @@ class scTenifoldKnkCUDA:
             if missing:
                 raise ValueError(f"KO genes not found after QC: {missing}")
 
+        # R: scTenifoldNet::checkMemory() after QC, before building networks
+        if self.check_mem:
+            try:
+                from .memory import check_memory
+
+                check_memory(self.qc_counts.shape[0], self.n_nets)
+            except Exception as exc:  # never let the estimate stop the run
+                warnings.warn(f"memory check skipped: {exc}", UserWarning)
+
         # 2. CPM normalization (scTenifoldNet::cpmNormalization)
         if self.cpm:
             _tlog("Step 2/6: CPM normalization")
@@ -1092,6 +1143,7 @@ class scTenifoldKnkCUDA:
             q=self.q,
             random_state=self.random_state,
             method=self.pc_method,
+            prior_network=self.prior_network,
         )
         _tlog(f"  -> {len(self.networks)} networks "
               f"({time.perf_counter()-t0:.1f}s)")

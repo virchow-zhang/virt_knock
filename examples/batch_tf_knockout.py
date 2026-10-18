@@ -128,6 +128,11 @@ def parse_args():
     p.add_argument("--max-mt-ratio", type=float, default=0.1,
                    help="Max mitochondrial read fraction per cell "
                         "(default: 0.1; -1 disables)")
+    p.add_argument("--prior-network", default=None,
+                   help="Two-column file (regulators, targets) whose edges keep "
+                        "their weight through the q filter")
+    p.add_argument("--no-memory-check", dest="check_mem", action="store_false",
+                   default=True, help="Skip the peak-memory estimate/warning")
     p.add_argument("--min-percent", type=float, default=0.01,
                    help="Min fraction of cells expressing a gene (default: 0.01)")
     p.add_argument("--min-exp-avg", type=float, default=0.01,
@@ -171,7 +176,7 @@ def load_tfs_from_file(tf_path, qc_genes):
     return [qc_lower[tf.lower()] for tf in all_tfs if tf.lower() in qc_lower]
 
 
-def build_wt_network(counts, args):
+def build_wt_network(counts, args, prior_network=None):
     """Build the WT network: PC networks -> CP/mean -> direction -> transpose."""
     print(f"\n[4] Building {args.n_nets} PC networks ({args.pc_method}) ...")
     t0 = time.perf_counter()
@@ -183,6 +188,7 @@ def build_wt_network(counts, args):
         q=args.q_thresh,
         random_state=args.seed,
         method=args.pc_method,
+        prior_network=prior_network,
     )
     print(f"    Built {len(networks)} networks in {time.perf_counter()-t0:.1f}s")
 
@@ -228,6 +234,16 @@ def main():
     print(f"  Direction:   {'ON' if args.direction else 'OFF'}")
     print(f"  CPM:         {'ON' if args.cpm else 'OFF'}")
     print(f"  Enrichment:  {'ON' if args.enrich else 'OFF'}")
+
+    prior_network = None
+    if args.prior_network:
+        from virt_knock.prior import read_prior_network
+
+        prior_sep = args.sep or (
+            "\t" if args.matrix.lower().endswith((".tsv", ".txt")) else ","
+        )
+        prior_network = read_prior_network(args.prior_network, sep=prior_sep)
+        print(f"  Prior edges: {len(prior_network)}")
 
     # ── 1. Load ──────────────────────────────────────────────────────────
     print("\n[1] Loading expression matrix ...")
@@ -290,7 +306,7 @@ def main():
         wt.columns = wt.columns.astype(str)
         print(f"    Loaded WT network: {wt.shape}")
     else:
-        wt = build_wt_network(counts, args)
+        wt = build_wt_network(counts, args, prior_network=prior_network)
         wt.to_csv(wt_path, compression="gzip")
         print(f"    Saved: {wt_path}")
 
@@ -323,6 +339,8 @@ def main():
         pc_method=args.pc_method,
         td_method=args.td_method,
         td_k=args.td_k,
+        prior_network=prior_network,
+        check_mem=args.check_mem,
         ma_dim=args.ma_dim,
         n_nets=args.n_nets,
         n_samp_cells=args.n_samp_cells,

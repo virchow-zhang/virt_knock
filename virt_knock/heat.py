@@ -21,7 +21,10 @@ efficient.
 All internal numerical work is done in ``float64`` for parity with R; the
 eigendecomposition runs through ``torch.linalg.eigh`` on the module-level
 ``DEVICE`` (CUDA when available, CPU otherwise; override with the
-``VIRT_KNOCK_DEVICE`` environment variable), with a ``numpy`` fallback.
+``VIRT_KNOCK_DEVICE`` environment variable), with a ``numpy`` fallback. The
+gene-gene Pearson correlation matrix behind :func:`knockout_direction` is
+likewise formed on ``DEVICE`` in ``float64``, gene block by gene block, with
+the same ``numpy`` fallback.
 """
 from __future__ import annotations
 
@@ -236,7 +239,8 @@ def _matrix_and_gene_names(
 
 # ─── 1. Heat kernel ─────────────────────────────────────────────────────────
 
-def heat_kernel(X: _Matrix, t: float = 10.0, symmetric: bool = True) -> np.ndarray:
+def heat_kernel(X: _Matrix, t: float = 10.0, symmetric: bool = True,
+                device=None) -> np.ndarray:
     """Spectral heat kernel of a gene-gene matrix.
 
     Computes ``H = sum_k exp(t * (lambda_k / lambda_max - 1)) v_k v_k^T`` from
@@ -253,6 +257,10 @@ def heat_kernel(X: _Matrix, t: float = 10.0, symmetric: bool = True) -> np.ndarr
         before the eigendecomposition (needed for directed networks such as
         the scTenifoldKnk WT network). If False, ``X`` must already be
         symmetric.
+    device : str or torch.device, optional
+        Device for the eigendecomposition and the reconstruction matmul.
+        ``None`` uses the module default (CUDA when available, otherwise CPU).
+        The result is always returned as a NumPy float64 array.
 
     Returns
     -------
@@ -281,12 +289,31 @@ def heat_kernel(X: _Matrix, t: float = 10.0, symmetric: bool = True) -> np.ndarr
     elif not _is_symmetric(matrix):
         raise ValueError("'X' is not symmetric; use 'symmetric = True'")
 
+    if torch is not None:
+        dev = DEVICE if device is None else torch.device(device)
+        if dev.type == "cuda":
+            try:
+                matrix_t = torch.from_numpy(
+                    np.ascontiguousarray(matrix, dtype=np.float64)).to(dev)
+                values, vectors = torch.linalg.eigh(matrix_t)
+                lambda_max = float(values.max())
+                if not np.isfinite(lambda_max) or lambda_max <= 0.0:
+                    raise ValueError(
+                        "The largest eigenvalue of 'X' must be positive"
+                    )
+                if t_value == 0.0:
+                    return np.eye(matrix.shape[0], dtype=np.float64)
+                weights = torch.exp(t_value * (values / lambda_max - 1.0))
+                kernel = (vectors * weights) @ vectors.T
+                return kernel.detach().cpu().numpy()
+            except (RuntimeError, NotImplementedError):
+                pass  # fall back to the NumPy/Numpy-eigh route below
+
     values, vectors = _eigh_symmetric(matrix)
     lambda_max = float(values.max())
     if not np.isfinite(lambda_max) or lambda_max <= 0.0:
         raise ValueError("The largest eigenvalue of 'X' must be positive")
     if t_value == 0.0:
-        # R: exp(0 * (lambda / lambda_max - 1)) == 1 for every eigenvalue
         return np.eye(matrix.shape[0], dtype=np.float64)
 
     # R: H <- E$vectors %*% (w * t(E$vectors))
@@ -649,18 +676,149 @@ def hk_manifold_alignment(
 
 # ─── 5. Knockout direction ─────────────────────────────────────────────────
 
-def _pearson_correlation(expression: np.ndarray) -> np.ndarray:
-    """Gene-gene Pearson correlation matrix, NA (NaN) entries set to zero."""
-    matrix = np.asarray(expression, dtype=np.float64)
-    if matrix.ndim != 2:
-        raise ValueError("'expression' must be a 2-D matrix")
-    if matrix.shape[0] == 0:
-        return np.zeros((0, 0), dtype=np.float64)
+#: Genes per block when forming the correlation matrix on the GPU.  The
+#: normalised expression matrix lives on the device once per call; only the
+#: rows of the ``(n_genes x n_genes)`` result are formed -- and copied back to
+#: the host -- in blocks, so the extra device memory stays at
+#: ``block * n_genes`` instead of a second gene-gene matrix.
+_GPU_CORR_BLOCK_GENES = 2000
+
+
+def _correlation_device() -> Optional[torch.device]:
+    """Device used for the GPU correlation kernel, or ``None`` for numpy.
+
+    Returns :data:`DEVICE` when it is a CUDA device that can run ``float64``
+    kernels, otherwise ``None`` (no CUDA, ``VIRT_KNOCK_DEVICE=cpu``, or a
+    device without float64 support).  Tests monkeypatch this to force the
+    reference numpy implementation.
+    """
+    if DEVICE.type != "cuda":
+        return None
+    try:
+        # Probe a real float64 kernel launch: some devices/drivers expose
+        # CUDA but cannot run double-precision work.
+        probe = torch.ones((2,), dtype=torch.float64, device=DEVICE)
+        result = float((probe @ probe).item())
+    except (RuntimeError, TypeError, NotImplementedError, AssertionError):
+        return None
+    return DEVICE if np.isfinite(result) else None
+
+
+def _pearson_correlation_numpy(matrix: np.ndarray) -> np.ndarray:
+    """Reference ``np.corrcoef`` implementation with NA (NaN) set to zero."""
     with np.errstate(invalid="ignore", divide="ignore"):
         correlation = np.corrcoef(matrix)
     correlation = np.atleast_2d(correlation)
     # R: R[is.na(R)] <- 0
     return np.where(np.isnan(correlation), 0.0, correlation)
+
+
+def _pearson_correlation_gpu(
+    matrix: np.ndarray,
+    block_genes: Optional[int] = None,
+    device: Optional[torch.device] = None,
+) -> np.ndarray:
+    """Gene-gene Pearson correlation matrix computed on the GPU.
+
+    Matches R's ``cor(t(L))``: genes are centred over cells, divided by their
+    sample standard deviation (``ddof=1``) and the correlation is
+    ``Z @ Z.T / (n_cells - 1)``.  A gene with zero (or non-finite) standard
+    deviation has undefined correlations, which R reports as ``NA`` and
+    :func:`_pearson_correlation` turns into zero; such rows and columns are
+    zeroed here.
+
+    Parameters
+    ----------
+    matrix : numpy.ndarray
+        ``genes x cells`` float64 expression matrix (log1p(CPM)).
+    block_genes : int, optional
+        Genes per block of the result.  Defaults to
+        :data:`_GPU_CORR_BLOCK_GENES`, read at call time so tests can shrink
+        it.
+    device : torch.device, optional
+        CUDA device to use.  Defaults to :func:`_correlation_device`.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(n_genes, n_genes)`` float64 correlation matrix on the host.
+    """
+    matrix = np.ascontiguousarray(matrix, dtype=np.float64)
+    if matrix.ndim != 2:
+        raise ValueError("'expression' must be a 2-D matrix")
+    n_genes, n_cells = matrix.shape
+    if n_genes == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    if n_cells < 2:
+        # R's cor() needs at least two observations per gene: NA -> 0.
+        return np.zeros((n_genes, n_genes), dtype=np.float64)
+
+    if device is None:
+        device = _correlation_device()
+        if device is None:
+            raise RuntimeError("the GPU correlation kernel requires a CUDA device")
+    else:
+        device = torch.device(device)
+    if block_genes is None:
+        block_genes = _GPU_CORR_BLOCK_GENES
+    block_genes = max(1, int(block_genes))
+    denominator = float(n_cells - 1)
+
+    # One host -> device copy per call; the CPU matrix is left untouched.
+    x = torch.tensor(matrix, dtype=torch.float64, device=device)
+    try:
+        # Pass 1: centre every gene in place and record its sum of squares.
+        sumsq = torch.empty(n_genes, dtype=torch.float64, device=device)
+        for start in range(0, n_genes, block_genes):
+            stop = min(start + block_genes, n_genes)
+            rows = x[start:stop]
+            rows.sub_(rows.mean(dim=1, keepdim=True))
+            sumsq[start:stop] = torch.einsum("ij,ij->i", rows, rows)
+        sd = torch.sqrt(sumsq / denominator)
+        invalid = ~torch.isfinite(sd) | (sd == 0.0)
+        safe_sd = torch.where(invalid, torch.ones_like(sd), sd)
+
+        # Pass 2: normalise every gene in place.  It has to finish before the
+        # matmul because the transposed operand below is a view of ``x``.
+        for start in range(0, n_genes, block_genes):
+            stop = min(start + block_genes, n_genes)
+            rows = x[start:stop].div_(safe_sd[start:stop].unsqueeze(1))
+            rows[invalid[start:stop]] = 0.0
+
+        # Pass 3: form the result gene block by block.
+        transposed = x.transpose(0, 1)  # n_cells x n_genes view
+        out = np.empty((n_genes, n_genes), dtype=np.float64)
+        for start in range(0, n_genes, block_genes):
+            stop = min(start + block_genes, n_genes)
+            correlation = x[start:stop] @ transposed
+            correlation.div_(denominator)
+            out[start:stop] = correlation.cpu().numpy()
+        return out
+    finally:
+        # Release the device copy of the expression matrix promptly.
+        del x
+
+
+def _pearson_correlation(expression: np.ndarray) -> np.ndarray:
+    """Gene-gene Pearson correlation matrix, NA (NaN) entries set to zero.
+
+    Runs on the GPU in ``float64`` when available (see
+    :func:`_correlation_device`) and falls back to
+    :func:`_pearson_correlation_numpy` otherwise.
+    """
+    matrix = np.asarray(expression, dtype=np.float64)
+    if matrix.ndim != 2:
+        raise ValueError("'expression' must be a 2-D matrix")
+    if matrix.shape[0] == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    device = _correlation_device()
+    if device is not None:
+        try:
+            return _pearson_correlation_gpu(matrix, device=device)
+        except (RuntimeError, NotImplementedError, AssertionError, MemoryError):
+            # e.g. the device ran out of memory: use the numpy reference.
+            pass
+    return _pearson_correlation_numpy(matrix)
 
 
 def knockout_direction(
