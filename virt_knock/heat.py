@@ -239,6 +239,22 @@ def _matrix_and_gene_names(
 
 # ─── 1. Heat kernel ─────────────────────────────────────────────────────────
 
+def _heat_kernel_torch(matrix_t: "torch.Tensor", t: float,
+                       symmetric: bool = True) -> "torch.Tensor":
+    """Heat kernel of a float64 torch matrix, entirely on its device."""
+    if symmetric:
+        matrix_t = (matrix_t + matrix_t.T) / 2.0
+    values, vectors = torch.linalg.eigh(matrix_t)
+    lambda_max = values.max()
+    if not bool(torch.isfinite(lambda_max)) or float(lambda_max) <= 0.0:
+        raise ValueError("The largest eigenvalue of 'X' must be positive")
+    if t == 0.0:
+        return torch.eye(matrix_t.shape[0], dtype=torch.float64,
+                         device=matrix_t.device)
+    weights = torch.exp(t * (values / lambda_max - 1.0))
+    return (vectors * weights) @ vectors.T
+
+
 def heat_kernel(X: _Matrix, t: float = 10.0, symmetric: bool = True,
                 device=None) -> np.ndarray:
     """Spectral heat kernel of a gene-gene matrix.
@@ -295,16 +311,7 @@ def heat_kernel(X: _Matrix, t: float = 10.0, symmetric: bool = True,
             try:
                 matrix_t = torch.from_numpy(
                     np.ascontiguousarray(matrix, dtype=np.float64)).to(dev)
-                values, vectors = torch.linalg.eigh(matrix_t)
-                lambda_max = float(values.max())
-                if not np.isfinite(lambda_max) or lambda_max <= 0.0:
-                    raise ValueError(
-                        "The largest eigenvalue of 'X' must be positive"
-                    )
-                if t_value == 0.0:
-                    return np.eye(matrix.shape[0], dtype=np.float64)
-                weights = torch.exp(t_value * (values / lambda_max - 1.0))
-                kernel = (vectors * weights) @ vectors.T
+                kernel = _heat_kernel_torch(matrix_t, t_value, symmetric=False)
                 return kernel.detach().cpu().numpy()
             except (RuntimeError, NotImplementedError):
                 pass  # fall back to the NumPy/Numpy-eigh route below
@@ -325,12 +332,18 @@ def heat_kernel(X: _Matrix, t: float = 10.0, symmetric: bool = True,
 # ─── 2. log1p(CPM) statistics ──────────────────────────────────────────────
 
 def log_cpm(
-    counts: _Matrix, genes: Optional[Sequence[Any]] = None
+    counts: _Matrix,
+    genes: Optional[Sequence[Any]] = None,
+    return_L: bool = True,
+    chunk_size: int = 2048,
 ) -> Dict[str, Any]:
     """Per-gene log1p(CPM) of selected genes and their mean/sd.
 
     Port of R's ``.logCPM``. Library sizes are the column sums of the *full*
-    counts matrix.
+    counts matrix.  Only the requested gene rows are converted to float64 (the
+    full matrix is never densified), the log1p(CPM) transform is done in place,
+    and the standard deviations are accumulated in row blocks instead of
+    creating a second full-size temporary.
 
     Parameters
     ----------
@@ -339,13 +352,20 @@ def log_cpm(
     genes : sequence, optional
         Genes to keep, in output order. Defaults to all genes of ``counts``.
         When ``counts`` has no gene names these must be row indices.
+    return_L : bool, default True
+        Include the log1p(CPM) matrix in the result.  Set False when only
+        ``mu``/``sd`` are needed (e.g. :func:`hk_manifold_alignment`) to avoid
+        retaining a large array.
+    chunk_size : int
+        Rows per block when accumulating the standard deviations.
 
     Returns
     -------
     dict
         ``{"L", "mu", "sd", "lib_size", "genes"}``:
 
-        - ``L``: float64 matrix (len(genes) x n_cells) of log1p(CPM),
+        - ``L``: float64 matrix (len(genes) x n_cells) of log1p(CPM), or
+          ``None`` when ``return_L=False``,
         - ``mu``: per-gene mean of ``L``,
         - ``sd``: per-gene population standard deviation of ``L``
           (divide by n, not n - 1); zero variance becomes NaN,
@@ -353,9 +373,12 @@ def log_cpm(
         - ``genes``: the gene names in row order (extra, used for lookup).
     """
     all_genes = list(counts.index) if isinstance(counts, pd.DataFrame) else None
-    matrix = _as_float_matrix(counts, "counts")
-    if matrix.shape[0] == 0:
-        raise ValueError("'counts' must contain at least one gene")
+    if all_genes is None:
+        matrix = _as_float_matrix(counts, "counts")
+        if matrix.ndim != 2:
+            raise ValueError("'counts' must be a 2-D matrix")
+        if matrix.shape[0] == 0:
+            raise ValueError("'counts' must contain at least one gene")
 
     if genes is None:
         if all_genes is None:
@@ -374,9 +397,12 @@ def log_cpm(
         if missing:
             raise ValueError(
                 "The following genes are not present in 'counts': "
-                + ", ".join(str(gene) for gene in missing)
+                + ", ".join(str(g) for g in missing)
             )
-        subset = matrix[[position[gene] for gene in gene_names], :]
+        rows = [position[gene] for gene in gene_names]
+        subset = counts.iloc[rows, :].to_numpy(dtype=np.float64)
+        lib_size = np.asarray(counts.sum(axis=0),
+                              dtype=np.float64).reshape(-1)
     else:
         try:
             rows = np.asarray([int(gene) for gene in gene_names], dtype=int)
@@ -386,25 +412,36 @@ def log_cpm(
             ) from None
         if rows.size and (rows.min() < 0 or rows.max() >= matrix.shape[0]):
             raise ValueError("gene index out of range in 'genes'")
-        subset = matrix[rows, :]
+        subset = np.ascontiguousarray(matrix[rows, :], dtype=np.float64)
         gene_names = [int(gene) for gene in gene_names]
+        lib_size = np.asarray(matrix.sum(axis=0), dtype=np.float64).reshape(-1)
 
-    lib_size = matrix.sum(axis=0, dtype=np.float64)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        L = np.log1p((subset / lib_size[None, :]) * 1e6)
+    n_genes, n_cells = subset.shape
+    L = np.array(subset, dtype=np.float64, order="C", copy=True)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        L /= lib_size[None, :]
+        L *= 1e6
+        np.log1p(L, out=L)
+
     mu = L.mean(axis=1)
-    with np.errstate(invalid="ignore"):
-        sd = np.sqrt(((L - mu[:, None]) ** 2).mean(axis=1))
+    sd = np.empty(n_genes, dtype=np.float64)
+    chunk = max(1, int(chunk_size))
+    with np.errstate(invalid="ignore", over="ignore"):
+        for start in range(0, n_genes, chunk):
+            stop = min(start + chunk, n_genes)
+            centred = L[start:stop, :] - mu[start:stop, None]
+            sd[start:stop] = np.sqrt(
+                np.einsum("ij,ij->i", centred, centred) / n_cells
+            )
     sd = np.where(sd == 0.0, np.nan, sd)
 
     return {
-        "L": L,
+        "L": L if return_L else None,
         "mu": mu,
         "sd": sd,
         "lib_size": lib_size,
         "genes": list(gene_names),
     }
-
 
 def regress_lib_size(stats: _Stats) -> np.ndarray:
     """Residuals of log1p(CPM) after regressing out log library size.
@@ -512,7 +549,11 @@ def kernel_effect(
 
     ko_sets = _as_ko_sets(gKOs)
     gene_position = {gene: index for index, gene in enumerate(h_genes)}
-    out = np.empty((len(ko_sets), matrix.shape[0]), dtype=np.float64)
+    n_genes = matrix.shape[0]
+
+    # Per-knockout loop: each row only touches the genes of its knockout set,
+    # so an all-gene screen costs O(n_genes^2) rather than O(n_genes^3).
+    out = np.empty((len(ko_sets), n_genes), dtype=np.float64)
     for row, ko in enumerate(ko_sets):
         missing = [gene for gene in ko if gene not in gene_position]
         if missing:
@@ -524,9 +565,27 @@ def kernel_effect(
         with np.errstate(divide="ignore", invalid="ignore"):
             w = -mu[indices] / sd[indices]
         w = np.where(np.isnan(w), 0.0, w)
-        effect = (w @ matrix[indices, :]) * sd
-        out[row] = np.where(np.isnan(effect), 0.0, effect)
-    return out
+        if indices.size == 1:
+            out[row] = w[0] * matrix[indices[0]] * sd
+        else:
+            out[row] = (w @ matrix[indices, :]) * sd
+    return np.where(np.isnan(out), 0.0, out)
+
+
+def _kernel_effect_torch(H_t: "torch.Tensor", mu_t: "torch.Tensor",
+                         sd_t: "torch.Tensor",
+                         ko_indices: Sequence) -> "torch.Tensor":
+    """Torch version of :func:`kernel_effect`, fully on the device."""
+    n_genes = int(H_t.shape[0])
+    weights = torch.zeros((len(ko_indices), n_genes), dtype=torch.float64,
+                          device=H_t.device)
+    for row, indices in enumerate(ko_indices):
+        indices = torch.as_tensor(indices, dtype=torch.long, device=H_t.device)
+        w = -mu_t[indices] / sd_t[indices]
+        w = torch.nan_to_num(w, nan=0.0)
+        weights[row].index_add_(0, indices, w)
+    effect = (weights @ H_t) * sd_t[None, :]
+    return torch.nan_to_num(effect, nan=0.0)
 
 
 # ─── 4. Heat-kernel manifold alignment ─────────────────────────────────────
@@ -657,7 +716,7 @@ def hk_manifold_alignment(
                 raise ValueError("'H' must be the heat kernel of 'wt_network'")
 
     # --- distances ---------------------------------------------------------
-    stats = log_cpm(counts, genes)
+    stats = log_cpm(counts, genes, return_L=False)
     distances = np.abs(kernel_effect(kernel, stats, ko_sets))
     distances = np.where(np.isnan(distances), 0.0, distances)
     # R: D[i, gKO[[i]]] <- S$mu[gKO[[i]]]
@@ -665,9 +724,15 @@ def hk_manifold_alignment(
     stats_position = {
         gene: index for index, gene in enumerate(stats["genes"])
     }
+    n_ko = len(ko_sets)
+    ko_mask = np.zeros((n_ko, distances.shape[1]), dtype=bool)
+    ko_values = np.zeros((n_ko, distances.shape[1]), dtype=np.float64)
     for row, ko in enumerate(ko_sets):
         for gene in ko:
-            distances[row, gene_position[gene]] = mu[stats_position[gene]]
+            column = gene_position[gene]
+            ko_mask[row, column] = True
+            ko_values[row, column] = mu[stats_position[gene]]
+    distances = np.where(ko_mask, ko_values, distances)
 
     return pd.DataFrame(
         distances, index=_ko_names(ko_sets), columns=list(genes)
@@ -821,6 +886,85 @@ def _pearson_correlation(expression: np.ndarray) -> np.ndarray:
     return _pearson_correlation_numpy(matrix)
 
 
+def _direction_gpu(
+    counts: _Matrix,
+    gene_names: Sequence[Any],
+    ko_sets: Sequence[Sequence[Any]],
+    t: float,
+    regress_lib_size: bool,
+) -> Optional[np.ndarray]:
+    """Whole direction kernel on the GPU (log-CPM, correlation, heat kernel).
+
+    Returns ``None`` when no CUDA device with float64 support is available;
+    callers then use the NumPy route.
+    """
+    device = _correlation_device()
+    if device is None:
+        return None
+
+    # Only the requested genes are densified; library sizes use all genes.
+    if isinstance(counts, pd.DataFrame):
+        all_genes = list(counts.index)
+        position = {}
+        for index, name in enumerate(all_genes):
+            position.setdefault(name, index)
+        rows = [position[g] for g in gene_names]
+        subset = counts.iloc[rows, :].to_numpy(dtype=np.float64)
+        lib_size = np.asarray(counts.sum(axis=0),
+                              dtype=np.float64).reshape(-1)
+    else:
+        matrix = _as_float_matrix(counts, "counts")
+        try:
+            rows = np.asarray([int(g) for g in gene_names], dtype=int)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "'genes' must be row indices when 'counts' has no gene names"
+            ) from None
+        subset = np.ascontiguousarray(matrix[rows, :], dtype=np.float64)
+        lib_size = np.asarray(matrix.sum(axis=0), dtype=np.float64).reshape(-1)
+
+    sub_t = torch.tensor(subset, dtype=torch.float64, device=device)
+    lib_t = torch.tensor(lib_size, dtype=torch.float64, device=device)
+    L = torch.log1p(sub_t / lib_t[None, :] * 1e6)
+    mu = L.mean(dim=1)
+    centred = L - mu[:, None]
+    sd = torch.sqrt((centred * centred).mean(dim=1))
+    sd = torch.where(sd == 0.0,
+                     torch.full_like(sd, float("nan")), sd)
+
+    n_cells = int(L.shape[1])
+    if regress_lib_size and n_cells > 1:
+        ll = torch.log(lib_t)
+        ll = ll - ll.mean()
+        denominator = (ll * ll).sum()
+        if float(denominator) > 0.0:
+            beta = (centred @ ll) / denominator
+            centred = centred - beta[:, None] * ll[None, :]
+
+    if n_cells < 2:
+        correlation = torch.zeros((L.shape[0], L.shape[0]),
+                                  dtype=torch.float64, device=device)
+    else:
+        x = centred.clone()
+        sumsq = (x * x).sum(dim=1)
+        sd_corr = torch.sqrt(sumsq / (n_cells - 1))
+        invalid = ~torch.isfinite(sd_corr) | (sd_corr == 0.0)
+        safe = torch.where(invalid, torch.ones_like(sd_corr), sd_corr)
+        x = x / safe[:, None]
+        x[invalid] = 0.0
+        correlation = (x @ x.T) / (n_cells - 1)
+
+    kernel = _heat_kernel_torch(correlation, t=t, symmetric=True)
+    gene_position = {gene: index for index, gene in enumerate(gene_names)}
+    ko_indices = [[gene_position[g] for g in ko] for ko in ko_sets]
+    effect = _kernel_effect_torch(kernel, mu, sd, ko_indices)
+    result = effect.detach().cpu().numpy()
+    del sub_t, lib_t, L, centred, mu, sd, correlation, kernel, effect
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return result
+
+
 def knockout_direction(
     counts: _Matrix,
     gKO: Any,
@@ -881,6 +1025,18 @@ def knockout_direction(
             "The following genes are not present in 'genes': "
             + ", ".join(str(gene) for gene in _unique(missing))
         )
+
+    # Whole kernel on the GPU when possible: log1p(CPM) -> optional
+    # library-size regression -> correlation -> heat kernel -> effect.
+    if _correlation_device() is not None:
+        try:
+            effect = _direction_gpu(counts, genes, ko_sets, t, regress_lib_size)
+            if effect is not None:
+                return pd.DataFrame(
+                    effect, index=_ko_names(ko_sets), columns=list(genes)
+                )
+        except (RuntimeError, NotImplementedError, MemoryError):
+            pass  # fall back to the NumPy route below
 
     stats = log_cpm(counts, genes)
     if regress_lib_size:
