@@ -145,10 +145,13 @@ def _check_networks(networks: object) -> Tuple[List[np.ndarray], int, int]:
     if not sequence:
         raise ValueError("'networks' must contain at least one network")
 
+    from scipy.sparse import isspmatrix_csr
     matrices: List[np.ndarray] = []
     shape: Optional[Tuple[int, int]] = None
     for index, network in enumerate(sequence):
-        if isinstance(network, pd.DataFrame):
+        if isspmatrix_csr(network):
+            array = network
+        elif isinstance(network, pd.DataFrame):
             array = network.to_numpy()
         else:
             try:
@@ -168,7 +171,7 @@ def _check_networks(networks: object) -> Tuple[List[np.ndarray], int, int]:
             )
         if array.shape[0] == 0:
             raise ValueError(f"network {index} must be non-empty")
-        if np.iscomplexobj(array) or not np.issubdtype(array.dtype, np.number):
+        if np.issubdtype(array.dtype, np.complexfloating) or not np.issubdtype(array.dtype, np.number):
             raise ValueError(
                 f"network {index} must contain real numeric values, got dtype "
                 f"{array.dtype}"
@@ -276,6 +279,59 @@ def _relative_fit(
 
 # ─── Public API ─────────────────────────────────────────────────────────────
 
+class _StreamedSlices:
+    """Last resort for dense networks that exceed the device budget."""
+    def __init__(self, matrices, device, transpose=False):
+        self.matrices, self.device, self.transpose = matrices, device, transpose
+
+    def __getitem__(self, index):
+        matrix = self.matrices[index]
+        if hasattr(matrix, "toarray"):
+            matrix = matrix.toarray()
+        x = torch.as_tensor(matrix, dtype=torch.float64, device=self.device)
+        return x.T if self.transpose else x
+
+
+def _cp_storage(matrices, device, budget=None):
+    """Keep FP64, choosing dense, exact CSR pairs or one slice at a time."""
+    n = len(matrices)
+    g = matrices[0].shape[0]
+    size = n * g * g * 8
+    if budget is None:
+        budget = size
+        if device.type == "cuda":
+            free, total = torch.cuda.mem_get_info(device)
+            cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+            budget = int(.68 * min(total, free + cached))
+    if size <= budget and not any(hasattr(x, "nnz") for x in matrices):
+        data = torch.empty((n, g, g), dtype=torch.float64, device=device)
+        for i, x in enumerate(matrices):
+            a = np.asarray(x, dtype=np.float64)
+            data[i].copy_(torch.from_numpy(a if a.flags.writeable else a.copy()))
+        return data, data.transpose(1, 2), float(torch.linalg.vector_norm(data)) ** 2
+
+    from scipy.sparse import csr_matrix
+    nnz = sum(a.nnz if hasattr(a, "nnz") else np.count_nonzero(a) for a in matrices)
+    if 24 * nnz + 8 * n * (g + 1) <= budget and g*g < 2**31:
+        def upload(m):
+            return torch.sparse_csr_tensor(
+                torch.from_numpy(m.indptr), torch.from_numpy(m.indices),
+                torch.from_numpy(m.data), size=m.shape, device=device,
+                dtype=torch.float64, check_invariants=True)
+        direct, reverse = [], []
+        norm_sq = 0.
+        for x in matrices:
+            m = csr_matrix(x, dtype=np.float64)
+            direct.append(upload(m))
+            reverse.append(upload(m.T.tocsr()))
+            norm_sq += float(torch.linalg.vector_norm(direct[-1].values())) ** 2
+        return direct, reverse, norm_sq
+    direct = _StreamedSlices(matrices, device)
+    reverse = _StreamedSlices(matrices, device, True)
+    norm_sq = sum(float(torch.linalg.vector_norm(direct[i])) ** 2 for i in range(n))
+    return direct, reverse, norm_sq
+
+
 def tensor_decompose_cp(
     networks: _Networks,
     gene_names: Optional[Sequence[object]] = None,
@@ -349,21 +405,9 @@ def tensor_decompose_cp(
     target_device = _resolve_device(device)
     dtype = torch.float64
 
-    # ── Build the (n_networks, g, g) tensor on the device ──────────────────
-    # Stored as (n, g, g) rather than (g, g, n): the per-network slice T[t]
-    # is then contiguous, which keeps the ALS matmuls BLAS-friendly.
-    tensor = torch.empty(
-        (n_networks, n_genes, n_genes), dtype=dtype, device=target_device
-    )
-    for index, matrix in enumerate(matrices):
-        host = np.asarray(matrix, dtype=np.float64)
-        if not host.flags.writeable:
-            host = host.copy()
-        tensor[index] = torch.as_tensor(host, dtype=dtype, device=target_device)
+    # All storage backends expose the same per-network FP64 products.
+    tensor, transposed, tensor_norm_sq = _cp_storage(matrices, target_device)
     del matrices
-
-    tensor_norm = float(torch.linalg.vector_norm(tensor))
-    tensor_norm_sq = tensor_norm * tensor_norm
 
     # Zero tensor: the rank-k reconstruction is exactly zero, fit = 1.
     if tensor_norm_sq == 0.0:
@@ -417,7 +461,7 @@ def tensor_decompose_cp(
         # Update B: M2[j,r] = sum_{i,t} T[i,j,t] A[i,r] C[t,r]
         m2 = torch.zeros((n_genes, k), dtype=dtype, device=target_device)
         for t in range(n_networks):
-            m2.addcmul_(tensor[t].T @ a, c[t].unsqueeze(0))
+            m2.addcmul_(transposed[t] @ a, c[t].unsqueeze(0))
         b = m2 @ torch.linalg.pinv((a.T @ a) * (c.T @ c))
         b, column_norms = _normalize_columns(b)
         c = c * column_norms
@@ -458,10 +502,10 @@ def tensor_decompose_cp(
 
     max_abs = float(np.max(np.abs(average))) if average.size else 0.0
     if max_abs > 0.0:
-        average = average / max_abs
-    average = np.round(average, n_decimal)
+        average /= max_abs
+    np.round(average, n_decimal, out=average)
     # Normalise IEEE negative zero so rounded output matches R's round().
-    average = np.where(average == 0.0, 0.0, average)
+    average[average == 0.0] = 0.0
 
     frame = pd.DataFrame(average, index=names, columns=names)
     frame.attrs["cp_fit"] = float(fit)
@@ -475,5 +519,5 @@ def tensor_decompose_cp(
             f"CP decomposition complete (norm explained: "
             f"{100.0 * fit:.1f}%, {iterations} iteration(s), {elapsed:.2f}s)"
         )
-    del tensor
+    del tensor, transposed
     return frame

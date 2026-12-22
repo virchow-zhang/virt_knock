@@ -316,6 +316,7 @@ def build_pc_networks(
     method: str = "exact",
     prior_network=None,
     verbose: bool = True,
+    *, _packed=False,
 ) -> List[np.ndarray]:
     """Build multiple PC networks with cell subsampling (bootstrap).
 
@@ -385,6 +386,11 @@ def build_pc_networks(
         else:
             sample = rng.choice(n_cells, n_samp_cells, replace=replace)
 
+        if _packed and DEVICE.type == "cuda":
+            # Sizes vary with the number of constant rows per bootstrap.
+            # Release inactive multi-GB slabs before a differently sized solve.
+            if torch.cuda.memory_reserved(DEVICE) > 8 * 1024**3:
+                torch.cuda.empty_cache()
         data_sub = data_df.iloc[:, sample].values
         if method == "exact":
             from .pcnet import pc_network_exact
@@ -394,7 +400,7 @@ def build_pc_networks(
                 n_comp=n_comp, q=q,
                 scale_scores=scale_scores, symmetric=symmetric,
                 gene_names=gene_names,
-                prior_network=prior_network,
+                prior_network=prior_network, _packed=_packed,
             )
         else:
             net = _make_one_pc_network(
@@ -405,7 +411,7 @@ def build_pc_networks(
                 prior_network=prior_network,
             )
         networks.append(net)
-        nnz = np.count_nonzero(net)
+        nnz = net.nnz if hasattr(net, "nnz") else np.count_nonzero(net)
         elapsed = time.perf_counter() - t0
         if verbose and _HAS_TQDM:
             iterator.set_postfix_str(f"{nnz} edges, {elapsed:.1f}s")
@@ -474,6 +480,65 @@ def virtual_knockout(
 
 # ─── 6. Manifold Alignment ──────────────────────────────────────────────────
 
+def _partial_alignment(X, Y, d, tol):
+    """Apply the original directed Laplacian without forming a 2n-square array."""
+    from scipy.sparse.linalg import LinearOperator, eigs
+    n = len(X)
+    mu = .9 * ((X.sum() + n*n) + (Y.sum() + n*n)) / (2*n)
+    x = torch.as_tensor(np.ascontiguousarray(X), dtype=torch.float64, device=DEVICE)
+    y = torch.as_tensor(np.ascontiguousarray(Y), dtype=torch.float64, device=DEVICE)
+    dx = x.sum(0) + (n + mu)
+    dy = y.sum(0) + (n + mu)
+
+    def apply(v):
+        u, w = torch.as_tensor(v, dtype=torch.float64, device=DEVICE).chunk(2)
+        first = dx*u - x.mv(u) - u.sum() - mu*w
+        second = dy*w - y.mv(w) - w.sum() - mu*u
+        return torch.cat((first, second)).cpu().numpy()
+
+    op = LinearOperator((2*n, 2*n), matvec=apply, dtype=np.float64)
+    # As in RSpectra, request twice the embedding dimension. A fixed start
+    # preserves reproducibility. Do not accept partially converged results.
+    v0 = np.random.RandomState(0).standard_normal(2*n)
+    vals, vecs = eigs(op, k=2*d, which="SR", tol=0., v0=v0)
+    valid = np.flatnonzero(vals.real > tol)
+    if len(valid) < d:
+        raise RuntimeError("Insufficient nonzero eigenmodes for alignment")
+    chosen = valid[np.argsort(vals.real[valid], kind="stable")[:d]]
+    for i in chosen:
+        v = vecs[:, i]
+        residual = apply(v.real) + 1j * apply(v.imag) - vals[i]*v
+        if not np.linalg.norm(residual) <= 1e-10 * max(1., abs(vals[i])):
+            raise RuntimeError("Directed eigenpair failed residual check")
+    return vecs[:, chosen].real.copy()
+
+
+def _dense_alignment(X, Y, d, tol, verbose):
+    n = len(X)
+    L = np.eye(n, dtype=np.float64)
+    w_X, w_Y = X + 1, Y + 1
+    w_XY = L * (0.9 * (np.sum(w_X) + np.sum(w_Y)) / (2 * n))
+
+    W = -np.block([[w_X, w_XY], [w_XY.T, w_Y]])
+    np.fill_diagonal(W, 0)
+    np.fill_diagonal(W, -W.sum(axis=0))
+
+    if verbose:
+        _tlog(f"Eigendecomposition ({2*n}x{2*n}) on {DEVICE} ...")
+
+    W_t = torch.from_numpy(W).to(DEVICE)
+    if np.array_equal(W, W.T):
+        evals, evecs = torch.linalg.eigh(W_t)
+    else:
+        # scTenifoldNet 1.4.3 selects the smallest real parts of the
+        # eigenvalues and uses the real parts of the right eigenvectors.
+        evals, evecs = torch.linalg.eig(W_t)
+        evals, evecs = evals.real, evecs.real
+    valid = torch.where(evals > tol)[0]
+    selected = valid[torch.argsort(evals[valid], stable=True)[:d]]
+    return evecs.index_select(1, selected).cpu().numpy()
+
+
 def manifold_alignment(
     X_df: pd.DataFrame,
     Y_df: pd.DataFrame,
@@ -505,34 +570,23 @@ def manifold_alignment(
     # the phase of the eigenvectors can depend on the input permutation.
     order = np.argsort([str(label) for label in shared], kind="stable")
     labels = [shared[i] for i in order]
-    X = X_df.loc[labels, labels].values.astype(np.float64)
-    Y = Y_df.loc[labels, labels].values.astype(np.float64)
+    def ordered(frame):
+        if list(frame.index) == labels and list(frame.columns) == labels:
+            return frame.to_numpy(dtype=np.float64)
+        return frame.loc[labels, labels].to_numpy(dtype=np.float64)
+
+    X, Y = ordered(X_df), ordered(Y_df)
     n = len(shared)
 
-    L = np.eye(n, dtype=np.float64)
-    w_X, w_Y = X + 1, Y + 1
-    w_XY = L * (0.9 * (np.sum(w_X) + np.sum(w_Y)) / (2 * n))
-
-    W = -np.block([[w_X, w_XY], [w_XY.T, w_Y]])
-    np.fill_diagonal(W, 0)
-    np.fill_diagonal(W, -W.sum(axis=0))
-
-    if verbose:
-        _tlog(f"Eigendecomposition ({2*n}x{2*n}) on {DEVICE} ...")
-
-    W_t = torch.from_numpy(W).to(DEVICE)
-    if np.array_equal(W, W.T):
-        evals, evecs = torch.linalg.eigh(W_t)
+    if n >= 4096 and 0 < d < n - 1:
+        if verbose:
+            _tlog(f"Partial eigendecomposition ({2*n}x{2*n}) on {DEVICE} with ARPACK")
+        evecs = _partial_alignment(X, Y, d, tol)
     else:
-        # scTenifoldNet 1.4.3 selects the smallest real parts of the
-        # eigenvalues and uses the real parts of the right eigenvectors.
-        evals, evecs = torch.linalg.eig(W_t)
-        evals, evecs = evals.real, evecs.real
-    valid = torch.where(evals > tol)[0]
-    selected = valid[torch.argsort(evals[valid], stable=True)[:d]]
-    d_actual = selected.numel()
+        evecs = _dense_alignment(X, Y, d, tol, verbose)
+    d_actual = evecs.shape[1]
     restore = np.argsort(order)
-    evecs = evecs.index_select(1, selected).cpu().numpy()[np.r_[restore, n + restore]]
+    evecs = evecs[np.r_[restore, n + restore]]
 
     x_lbl = [f"X_{g}" for g in shared]
     y_lbl = [f"Y_{g}" for g in shared]
@@ -1143,6 +1197,8 @@ class scTenifoldKnkCUDA:
         # 3. PC networks
         _tlog(f"Step 3/6: PC Network Construction ({self.pc_method})")
         t0 = time.perf_counter()
+        packed = (DEVICE.type == "cuda" and self.td_method == "cp" and
+                  self.pc_method == "exact" and self.cpm_data.shape[0] >= 8192 and self.q >= .8)
         self.networks = build_pc_networks(
             self.cpm_data,
             n_nets=self.n_nets,
@@ -1151,6 +1207,7 @@ class scTenifoldKnkCUDA:
             q=self.q,
             random_state=self.random_state,
             method=self.pc_method,
+            _packed=packed,
             prior_network=self.prior_network,
         )
         _tlog(f"  -> {len(self.networks)} networks "
@@ -1161,6 +1218,8 @@ class scTenifoldKnkCUDA:
         t0 = time.perf_counter()
         if self.td_method == "cp":
             from .tensor import tensor_decompose_cp
+            if packed:
+                torch.cuda.empty_cache()
 
             wt = tensor_decompose_cp(
                 self.networks,

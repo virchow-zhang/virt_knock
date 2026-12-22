@@ -453,21 +453,62 @@ def _secular_weights_torch(z, d, n_comp, device):
     return w[:n_eig_input, :]
 
 
+def _bracketed_order_stats(flat, lower, upper):
+    """Exact rank selection. Sampling only proposes a search interval."""
+    n = flat.numel()
+    sample = torch.sort(flat[::max(1, n // 524288)]).values
+    center = lower * (sample.numel() - 1) // (n - 1)
+    left = sample[max(0, center - 1536)]
+    right = sample[min(sample.numel() - 1, center + 1536)]
+    below = int((flat < left).sum(dtype=torch.int32))
+    through = int((flat <= right).sum(dtype=torch.int32))
+    if below <= lower and upper < through:
+        if bool(left == right):
+            return left, right
+        if through - below <= 8_000_000:
+            # Keep the mask but never form a full int64 sort permutation.
+            ix = torch.nonzero((flat >= left) & (flat <= right)).flatten()
+            values = torch.sort(flat.index_select(0, ix)).values
+            return values[lower - below], values[upper - below]
+    # Ties or strong periodic structure can defeat the proposed interval.
+    return torch.kthvalue(flat, lower + 1).values, torch.kthvalue(flat, upper + 1).values
+
+
 def _torch_quantile_linear(tensor, q):
     """Type-7 linear quantile of a 2-D tensor (``torch.quantile`` has a size
     limit that the gene x gene coefficient matrices exceed)."""
     flat = tensor.reshape(-1)
     n = int(flat.numel())
-    values = torch.sort(flat).values
+
     position = float(q) * (n - 1)
     lower = int(math.floor(position))
     upper = min(lower + 1, n - 1)
     fraction = position - lower
-    return values[lower] + (values[upper] - values[lower]) * fraction
+    if 16_777_216 <= n < 2**31:
+        lo, hi = _bracketed_order_stats(flat, lower, upper)
+    else:
+        values = torch.sort(flat).values
+        lo, hi = values[lower], values[upper]
+    return lo + (hi - lo) * fraction
+
+
+def _pack_network(network, used):
+    """Copy only retained entries. Restore constant genes as empty rows/columns."""
+    from scipy.sparse import csr_matrix
+    keep = np.flatnonzero(used)
+    index = torch.as_tensor(keep, device=network.device, dtype=torch.int32)
+    rows = np.zeros(len(used) + 1, dtype=np.int32)
+    rows[keep + 1] = (network != 0).sum(1, dtype=torch.int32).cpu().numpy()
+    np.cumsum(rows, out=rows)
+    flat = network.reshape(-1)
+    positions = torch.nonzero(flat).flatten()
+    cols = index[positions.remainder(len(keep))].cpu().numpy()
+    vals = flat.index_select(0, positions).cpu().numpy()
+    return csr_matrix((vals, cols, rows), shape=(len(used), len(used)))
 
 
 def _pc_network_exact_torch(x, gene_names, n_comp, q, scale_scores, symmetric,
-                            prior_network, used, device):
+                            prior_network, used, device, packed=False):
     """Exact pcNet on the GPU (torch float64); returns a numpy network."""
     genes, cells = x.shape
     device = torch.device(device)
@@ -503,7 +544,7 @@ def _pc_network_exact_torch(x, gene_names, n_comp, q, scale_scores, symmetric,
     if scale_scores:
         max_abs = network.abs().max()
         if torch.isfinite(max_abs) and float(max_abs) > 0:
-            network = network / max_abs
+            network.div_(max_abs)
 
     prior_counts = None
     if prior_network is not None:
@@ -512,9 +553,10 @@ def _pc_network_exact_torch(x, gene_names, n_comp, q, scale_scores, symmetric,
     if prior_counts is None and 0.0 < q < 1.0:
         try:
             threshold = _torch_quantile_linear(network.abs(), float(q))
-            network = torch.where(network.abs() < threshold,
-                                  torch.zeros((), dtype=torch.float64,
-                                              device=device), network)
+            for block in network.split(2048):
+                block.masked_fill_(block.abs() < threshold, 0.0)
+            if packed and network.numel() < 2**31:
+                return _pack_network(network, used)
             network_np = network.detach().cpu().numpy()
         except RuntimeError:
             # torch.quantile/sort limits on very large tensors: filter on CPU
@@ -543,6 +585,7 @@ def pc_network_exact(
     gene_names: Optional[Sequence] = None,
     device=None,
     prior_network=None,
+    *, _packed=False,
 ) -> np.ndarray:
     """Exact principal-component regression network (``scTenifoldNet::pcNet``).
 
@@ -650,7 +693,7 @@ def pc_network_exact(
             try:
                 return _pc_network_exact_torch(
                     x, names, n_comp, q, scale_scores, symmetric,
-                    prior_network, used, dev,
+                    prior_network, used, dev, _packed,
                 )
             except (RuntimeError, NotImplementedError) as exc:
                 warnings.warn(

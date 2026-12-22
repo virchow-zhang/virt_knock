@@ -7,7 +7,12 @@
 
 GPU-accelerated implementation of the **scTenifoldKnk** algorithm (Osorio et al., *Patterns*, 2022) for predicting gene function via single-cell gene regulatory network perturbation.
 
-> **Local audit build 0.6.2+audit.1**. CP-ALS uses float64 on both devices.
+> **0.6.2+audit.2**. See [20k V100 validation](V100.md) for the measured
+> FP64 memory footprint, real PBMC comparison against R, and limitations.
+> Large CUDA runs can use lossless CSR storage, a smaller cell Gram matrix
+> for direction scores, and a matrix-free directed eigensolver.
+
+> **Historical baseline 0.6.2+audit.1**. CP-ALS uses float64 on both devices.
 > Its dense tensor requires 8 × networks × genes² bytes before workspace.
 > Directed alignment uses a general dense eigensolver, which can involve CPU work.
 > Complex modes are projected to real parts as in R. Their phases and degenerate

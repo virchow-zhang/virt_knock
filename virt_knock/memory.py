@@ -147,12 +147,10 @@ def check_memory(
     if warn and np.isfinite(available) and required > available:
         gb = lambda value: f"{value / 1e9:.1f}"  # noqa: E731
         warnings.warn(
-            f"Estimated peak memory for {n_genes:,} genes and {n_nets} "
-            f"network(s) is ~{gb(required)} GB, but only {gb(available)} GB "
-            f"of {gb(total)} GB is available. With the memory available, at "
-            f"most ~{int(max_genes):,} genes can be used. Consider reducing "
-            "the number of genes (e.g. with min_percent / min_exp_avg) or of "
-            "networks (n_nets).",
+            f"Estimated peak memory under the R dense model for {n_genes:,} genes "
+            f"and {n_nets} networks is ~{gb(required)} GB. Available host "
+            f"memory is {gb(available)} of {gb(total)} GB. The estimate "
+            f"(~{int(max_genes):,} genes) does not model sparse CP or GPU memory.",
             UserWarning,
             stacklevel=2,
         )

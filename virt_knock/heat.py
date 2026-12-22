@@ -220,12 +220,31 @@ def _matrix_and_gene_names(
 
 # ─── 1. Heat kernel ─────────────────────────────────────────────────────────
 
+def _symmetrize_owned(a, block=2048):
+    """Average paired tiles without allocating another full square matrix."""
+    for i in range(0, len(a), block):
+        u = slice(i, i + block)
+        for j in range(0, i + 1, block):
+            v = slice(j, j + block)
+            mean = (a[u, v] + a[v, u].T).mul_(.5)
+            a[u, v].copy_(mean)
+            if i != j:
+                a[v, u].copy_(mean.T)
+
+
 def _heat_kernel_torch(matrix_t: "torch.Tensor", t: float,
                        symmetric: bool = True) -> "torch.Tensor":
     """Heat kernel of a float64 torch matrix, entirely on its device."""
     if symmetric:
         matrix_t = (matrix_t + matrix_t.T) / 2.0
-    values, vectors = torch.linalg.eigh(matrix_t)
+    if matrix_t.is_cuda and len(matrix_t) >= 8192 and not matrix_t.requires_grad:
+        # Private symmetric work buffer, column-major storage for cuSOLVER.
+        buf = matrix_t.T if matrix_t.is_contiguous() else matrix_t
+        values = torch.empty(len(buf), dtype=buf.dtype, device=buf.device)
+        torch.cuda.empty_cache()
+        values, vectors = torch.linalg.eigh(buf, out=(values, buf))
+    else:
+        values, vectors = torch.linalg.eigh(matrix_t)
     lambda_max = values.max()
     if not bool(torch.isfinite(lambda_max)) or float(lambda_max) <= 0.0:
         raise ValueError("The largest eigenvalue of 'X' must be positive")
@@ -233,7 +252,13 @@ def _heat_kernel_torch(matrix_t: "torch.Tensor", t: float,
         return torch.eye(matrix_t.shape[0], dtype=torch.float64,
                          device=matrix_t.device)
     weights = torch.exp(t * (values / lambda_max - 1.0))
-    return (vectors * weights) @ vectors.T
+    if len(values) < 8192:
+        return (vectors * weights) @ vectors.T
+    result = torch.empty_like(vectors, memory_format=torch.contiguous_format)
+    for i in range(0, len(values), 2048):
+        rows = slice(i, i + 2048)
+        torch.mm(vectors[rows] * weights, vectors.T, out=result[rows])
+    return result
 
 
 def heat_kernel(X: _Matrix, t: float = 10.0, symmetric: bool = True,
@@ -612,6 +637,13 @@ def _kernel_effect_torch(H_t: "torch.Tensor", mu_t: "torch.Tensor",
                          sd_t: "torch.Tensor",
                          ko_indices: Sequence) -> "torch.Tensor":
     """Torch version of :func:`kernel_effect`, fully on the device."""
+    if all(len(indices) == 1 for indices in ko_indices):
+        # Each row uses just one kernel row, never build a dense K x G
+        # matrix of mostly-zero weights or multiply that matrix by H.
+        idx = torch.tensor([v[0] for v in ko_indices], device=H_t.device, dtype=torch.long)
+        weights = torch.nan_to_num(-mu_t[idx] / sd_t[idx], nan=0.0)
+        result = H_t.index_select(0, idx)
+        return result.mul_(weights[:, None]).mul_(sd_t[None, :]).nan_to_num_(nan=0.)
     n_genes = int(H_t.shape[0])
     weights = torch.zeros((len(ko_indices), n_genes), dtype=torch.float64,
                           device=H_t.device)
@@ -625,6 +657,34 @@ def _kernel_effect_torch(H_t: "torch.Tensor", mu_t: "torch.Tensor",
 
 
 # ─── 4. Heat-kernel manifold alignment ─────────────────────────────────────
+
+def _network_heat(network, t, device):
+    """An isolated zero row AND column contribute only exp(-t) on the diagonal."""
+    active = None
+    if len(network) >= 8192:
+        nz = np.flatnonzero(np.any(network, axis=0) | np.any(network, axis=1))
+        if 0 < len(nz) < len(network):
+            active = nz
+    if len(network) >= 8192:
+        torch.cuda.empty_cache()
+    if active is None:
+        mat = torch.tensor(network, dtype=torch.float64, device=device)
+    else:
+        mat = torch.tensor(network[np.ix_(active, active)], dtype=torch.float64, device=device)
+    mat.fill_diagonal_(0.)
+    _symmetrize_owned(mat)
+    kernel = _heat_kernel_torch(mat, t, symmetric=False)
+    del mat
+    if active is None:
+        return kernel
+    full = torch.zeros(network.shape, dtype=torch.float64, device=device)
+    full.fill_diagonal_(float(np.exp(-t)))
+    idx = torch.tensor(active, device=device)
+    for i in range(0, len(idx), 1024):
+        rows = slice(i, i + 1024)
+        full[idx[rows, None], idx[None, :]] = kernel[rows]
+    return full
+
 
 def hk_manifold_alignment(
     wt_network: _Matrix,
@@ -754,10 +814,7 @@ def hk_manifold_alignment(
                     )
                 kernel_t = H.to(device=device, dtype=torch.float64)
             elif H is None:
-                network_t = torch.tensor(network, dtype=torch.float64,
-                                         device=device)
-                network_t.fill_diagonal_(0.0)
-                kernel_t = _heat_kernel_torch(network_t, t)
+                kernel_t = _network_heat(network, t, device)
             else:
                 kernel_np, kernel_genes = _matrix_and_gene_names(H, genes)
                 if list(kernel_genes) != list(genes):
@@ -774,18 +831,13 @@ def hk_manifold_alignment(
 
             _L_t, mu_t, sd_t, _lib_t = _log_cpm_gpu(counts, genes, device)
             ko_indices = [[gene_position[g] for g in ko] for ko in ko_sets]
-            effect = _kernel_effect_torch(kernel_t, mu_t, sd_t, ko_indices)
-            distances_t = effect.abs()
-            n_ko, n_g = len(ko_sets), len(genes)
-            mask = torch.zeros((n_ko, n_g), dtype=torch.bool, device=device)
-            values = torch.zeros((n_ko, n_g), dtype=torch.float64,
-                                 device=device)
-            for row, ko in enumerate(ko_sets):
-                columns = torch.tensor([gene_position[g] for g in ko],
-                                       dtype=torch.long, device=device)
-                mask[row, columns] = True
-                values[row, columns] = mu_t[columns]
-            distances_t = torch.where(mask, values, distances_t)
+            del _L_t, _lib_t
+            distances_t = _kernel_effect_torch(kernel_t, mu_t, sd_t, ko_indices).abs_()
+            rows = [i for i, ko in enumerate(ko_indices) for _ in ko]
+            cols = [j for ko in ko_indices for j in ko]
+            ri = torch.tensor(rows, dtype=torch.long, device=device)
+            ci = torch.tensor(cols, dtype=torch.long, device=device)
+            distances_t[ri, ci] = mu_t[ci]
             if return_tensor:
                 return distances_t
             return pd.DataFrame(
@@ -1021,13 +1073,45 @@ def _log_cpm_gpu(
 
     sub_t = torch.tensor(subset, dtype=torch.float64, device=device)
     lib_t = torch.tensor(lib_size, dtype=torch.float64, device=device)
-    L = torch.log1p(sub_t / lib_t[None, :] * 1e6)
+    L = sub_t.div_(lib_t[None, :]).mul_(1e6).log1p_()
     mu = L.mean(dim=1)
     centred = L - mu[:, None]
     sd = torch.sqrt((centred * centred).mean(dim=1))
     sd = torch.where(sd == 0.0,
                      torch.full_like(sd, float("nan")), sd)
     return L, mu, sd, lib_t
+
+
+def _dual_direction(x, mu, sd, indices, t):
+    """Evaluate the same spectral function via the smaller cell Gram matrix.
+
+    With C = XX' / m and G = X'X / m, f(C) = f(0)I + X h(G) X' / m,
+    h(z) = (f(z) - f(0))/z. Keep every mode and use h(0) = f'(0).
+    Only requested rows are reconstructed.
+    """
+    m = x.shape[1] - 1
+    gram = (x.T @ x).div_(m)
+    _symmetrize_owned(gram)
+    buf = gram.T
+    vals = torch.empty(len(buf), device=x.device, dtype=x.dtype)
+    vals, vec = torch.linalg.eigh(buf, out=(vals, buf))
+    largest = vals[-1]
+    if not bool(torch.isfinite(largest)) or float(largest) <= 0:
+        raise ValueError("The largest eigenvalue of 'X' must be positive")
+    z = t * (vals / largest)
+    base = float(np.exp(-t))
+    h = torch.where(vals == 0, base * t / largest,
+                    torch.exp(z - t) * (-torch.expm1(-z)) / vals)
+    idx = torch.tensor([i for group in indices for i in group],
+                       device=x.device, dtype=torch.long)
+    projected = (x.index_select(0, idx) @ vec) * (h / m)
+    rows = (projected @ vec.T) @ x.T
+    rows[torch.arange(len(idx), device=x.device), idx] += base
+    weights = torch.nan_to_num(-mu[idx] / sd[idx], nan=0.)
+    rows.mul_(weights[:, None])
+    if len(indices) != len(idx):
+        rows = torch.stack([part.sum(0) for part in rows.split([len(v) for v in indices])])
+    return rows.mul_(sd[None, :]).nan_to_num_(nan=0.)
 
 
 def _direction_gpu(
@@ -1047,7 +1131,7 @@ def _direction_gpu(
         return None
 
     L, mu, sd, lib_t = _log_cpm_gpu(counts, gene_names, device)
-    centred = L - mu[:, None]
+    centred = L.sub_(mu[:, None])
     n_cells = int(L.shape[1])
     if regress_lib_size and n_cells > 1:
         ll = torch.log(lib_t)
@@ -1061,21 +1145,29 @@ def _direction_gpu(
         correlation = torch.zeros((L.shape[0], L.shape[0]),
                                   dtype=torch.float64, device=device)
     else:
-        x = centred.clone()
+        x = centred
         sumsq = (x * x).sum(dim=1)
         sd_corr = torch.sqrt(sumsq / (n_cells - 1))
         invalid = ~torch.isfinite(sd_corr) | (sd_corr == 0.0)
         safe = torch.where(invalid, torch.ones_like(sd_corr), sd_corr)
-        x = x / safe[:, None]
+        x.div_(safe[:, None])
         x[invalid] = 0.0
-        correlation = (x @ x.T) / (n_cells - 1)
+        if len(x) >= 4096 and n_cells <= .7 * len(x) and sum(map(len, ko_sets)) <= 1024:
+            position = {gene: i for i, gene in enumerate(gene_names)}
+            groups = [[position[g] for g in ko] for ko in ko_sets]
+            return _dual_direction(x, mu, sd, groups, t).cpu().numpy()
+        correlation = (x @ x.T).div_(n_cells - 1)
+        del x
 
-    kernel = _heat_kernel_torch(correlation, t=t, symmetric=True)
+    del L, centred
+    _symmetrize_owned(correlation)
+    kernel = _heat_kernel_torch(correlation, t=t, symmetric=False)
+    del correlation
     gene_position = {gene: index for index, gene in enumerate(gene_names)}
     ko_indices = [[gene_position[g] for g in ko] for ko in ko_sets]
     effect = _kernel_effect_torch(kernel, mu, sd, ko_indices)
     result = effect.detach().cpu().numpy()
-    del L, mu, sd, lib_t, centred, correlation, kernel, effect
+    del mu, sd, lib_t, kernel, effect
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return result
