@@ -456,20 +456,30 @@ def _secular_weights_torch(z, d, n_comp, device):
 def _bracketed_order_stats(flat, lower, upper):
     """Exact rank selection. Sampling only proposes a search interval."""
     n = flat.numel()
-    sample = torch.sort(flat[::max(1, n // 524288)]).values
-    center = lower * (sample.numel() - 1) // (n - 1)
-    left = sample[max(0, center - 1536)]
-    right = sample[min(sample.numel() - 1, center + 1536)]
-    below = int((flat < left).sum(dtype=torch.int32))
-    through = int((flat <= right).sum(dtype=torch.int32))
-    if below <= lower and upper < through:
-        if bool(left == right):
-            return left, right
-        if through - below <= 8_000_000:
-            # Keep the mask but never form a full int64 sort permutation.
-            ix = torch.nonzero((flat >= left) & (flat <= right)).flatten()
-            values = torch.sort(flat.index_select(0, ix)).values
-            return values[lower - below], values[upper - below]
+    # A regular stride can repeatedly land in the same columns for some
+    # bootstrap sizes. Retry once with evenly spaced positions spanning
+    # the full array. Both proposals are verified against every element.
+    for attempt in range(2):
+        if attempt == 0:
+            sample = torch.sort(flat[::max(1, n // 524288)]).values
+        else:
+            if n <= 524288:
+                break
+            idx = torch.arange(524288, device=flat.device) * n // 524288
+            sample = torch.sort(flat.index_select(0, idx)).values
+        center = lower * (sample.numel() - 1) // (n - 1)
+        left = sample[max(0, center - 1536)]
+        right = sample[min(sample.numel() - 1, center + 1536)]
+        below = int((flat < left).sum(dtype=torch.int32))
+        through = int((flat <= right).sum(dtype=torch.int32))
+        if below <= lower and upper < through:
+            if bool(left == right):
+                return left, right
+            if through - below <= 8_000_000:
+                # Keep the mask but never form a full int64 sort permutation.
+                ix = torch.nonzero((flat >= left) & (flat <= right)).flatten()
+                values = torch.sort(flat.index_select(0, ix)).values
+                return values[lower - below], values[upper - below]
     # Ties or strong periodic structure can defeat the proposed interval.
     return torch.kthvalue(flat, lower + 1).values, torch.kthvalue(flat, upper + 1).values
 

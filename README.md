@@ -7,7 +7,12 @@
 
 GPU-accelerated implementation of the **scTenifoldKnk** algorithm (Osorio et al., *Patterns*, 2022) for predicting gene function via single-cell gene regulatory network perturbation.
 
-> **0.6.2+audit.2**. See [20k V100 validation](V100.md) for the measured
+> **0.6.2+audit.3**. Integer seeds now use R-compatible sampling and CP
+> initialization. Use `--rng-mode numpy` to reproduce the previous streams.
+> For strict numerical comparison add `--r-numerics` (Rscript, plus RSpectra for
+> manifold alignment). See [independent seed validation](SEEDS.md).
+
+> **Historical 0.6.2+audit.2**. See [20k V100 validation](V100.md) for the measured
 > FP64 memory footprint, real PBMC comparison against R, and limitations.
 > Large CUDA runs can use lossless CSR storage, a smaller cell Gram matrix
 > for direction scores, and a matrix-free directed eigensolver.
@@ -45,7 +50,7 @@ GPU-accelerated implementation of the **scTenifoldKnk** algorithm (Osorio et al.
 - **Prior gene regulatory networks** (`--prior-network`, regulators/targets): prior edges keep their weight through the quantile filter, duplicates are weighted by multiplicity, unknown genes are ignored — matching `pcNet(priorNetwork=...)` 1.4.3, with both PC solvers and the batch script.
 - **Memory estimate** (`check_memory`, `--no-memory-check`): port of `scTenifoldNet::checkMemory`'s calibrated model; the pipeline warns after QC when the estimated tensor memory exceeds the available host memory.
 - **Heat-kernel reconstruction and direction correlation on the GPU** (0.6.0 baseline; 0.6.1 extends it to the whole direction chain).
-- CP tensor decomposition still uses random initialization **as R does**; it is deterministic given `--seed` but cannot be bit-identical to an R run (inherent to CP-ALS).
+- Integer seeds now initialize a fresh local R-compatible stream for CP, separate from cell sampling.
 - **Benchmark script** for CPU/GPU: `benchmark/bench_v100.py`.
 
 ## What is new in 0.5.0 (exact upstream pipeline)
@@ -339,7 +344,7 @@ The stacked bootstrap networks form a genes × genes × networks tensor. `td_met
 T ≈ Σ_r λ_r a_r ∘ b_r ∘ c_r
 ```
 
-The reconstructed tensor is averaged over the network dimension, rescaled to max |weight| = 1 and rounded to `td_n_decimal = 3` decimals, matching `scTenifoldNet::tensorDecomposition`. CP has a random initialization (deterministic here given `random_state`), so it is not bit-identical to R's rTensor run — the rank-K reconstruction is the same algorithmic object. `--td-method mean` restores the 0.4 bootstrap mean.
+The reconstructed tensor is averaged over the network dimension, rescaled to max |weight| = 1 and rounded to `td_n_decimal = 3` decimals, matching `scTenifoldNet::tensorDecomposition`. Integer seeds generate normal initial factors in R matrix order. Floating-point convergence can vary across solvers. `--td-method mean` restores the 0.4 bootstrap mean.
 
 ### Manifold alignment (`ma_method="manifold"`, default for single/multi-gene knockouts)
 
@@ -415,7 +420,9 @@ In single-cell data, log1p(CPM) expression can still follow sequencing depth, wh
 | `--q` | `0.9` | Quantile threshold for edge pruning (R default; 0/1 disables) |
 | `--strict-lambda` | `0` | Direction pruning strength (0 = off) |
 | `--ma-dim` | `2` | Manifold alignment dimension |
-| `--seed` | `42` | Random seed |
+| `--seed` | `42` | Integer seed. Set it explicitly when comparing with R (default 1). |
+| `--rng-mode` | `r` | R-compatible integer seeds or legacy `numpy` |
+| `--r-numerics` | off | Use R spectral alignment for comparisons sensitive to round-off |
 | `--min-lib-size` | `1000` | Min library size per cell |
 | `--max-mt-ratio` | `0.1` | Max mitochondrial read fraction per cell (negative disables) |
 | `--min-percent` | `0.05` | Min fraction of cells expressing a gene |
@@ -485,7 +492,7 @@ The R implementations are validated by `scripts/validate_vs_r.py`, which `source
 
 Remaining differences from the R package:
 
-- **Tensor decomposition**: CP has a random initialization *in R too* (rTensor `cpDecomposition`), so it is not bit-identical; the implementation here is deterministic given `--seed`, uses the same rank/iteration/tolerance/rounding settings, and is validated by exact low-rank recovery and against tensorly's independent CP implementation.
+- **Tensor decomposition** uses R-compatible initial factors for integer seeds in this build. See SEEDS.md for the numerical comparison.
 - Per-subsample zero-expression genes are handled as constant genes (same zero rows/columns as R's padding).
 - The **PCA layout** of `perturbation_map` can differ from R by an overall sign of the axes (the singular-vector sign is arbitrary in both implementations).
 

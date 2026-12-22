@@ -148,6 +148,10 @@ Examples:
                         help="Direction pruning strength (default: 0)")
     parser.add_argument("--ma-dim", type=int, default=2,
                         help="Manifold alignment dimension (default: 2)")
+    parser.add_argument("--r-numerics", action="store_true",
+                        help="Use R CPU spectral alignment for strict comparisons (requires Rscript)")
+    parser.add_argument("--rng-mode", choices=["r", "numpy"], default="r",
+                        help="R-compatible integer seeds (default) or legacy NumPy")
     parser.add_argument("--seed", type=int, default=42,
                         help="Random seed (default: 42)")
     parser.add_argument("--min-lib-size", type=float, default=1000,
@@ -284,7 +288,7 @@ Examples:
         prior_network=prior_network,
         check_mem=args.check_mem,
         transcriptome_wide=args.transcriptome_wide,
-        random_state=args.seed,
+        random_state=args.seed, rng_mode=args.rng_mode, r_numerics=args.r_numerics,
         qc_kws={
             "min_lib_size": args.min_lib_size,
             "remove_outlier_cells": True,

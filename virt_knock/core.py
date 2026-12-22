@@ -32,6 +32,7 @@ import torch
 from scipy import stats
 
 from ._device import DEVICE
+from ._rng import make_stream
 
 if TYPE_CHECKING:  # avoid import cycles at runtime
     from .perturbation import TranscriptomeWideResult
@@ -316,7 +317,7 @@ def build_pc_networks(
     method: str = "exact",
     prior_network=None,
     verbose: bool = True,
-    *, _packed=False,
+    *, rng_mode="r", _packed=False,
 ) -> List[np.ndarray]:
     """Build multiple PC networks with cell subsampling (bootstrap).
 
@@ -340,7 +341,9 @@ def build_pc_networks(
     scale_scores : bool
         Normalise by max absolute weight.
     random_state : int
-        Seed for reproducibility.
+        Integer seed for reproducibility.
+    rng_mode : {"r", "numpy"}
+        R-compatible integer seeds by default. Use numpy for historical outputs.
     replace : bool
         Sample cells with replacement.
     method : {"exact", "randomized"}
@@ -364,7 +367,7 @@ def build_pc_networks(
         raise ValueError("'method' must be 'exact' or 'randomized'")
     gene_names = data_df.index.to_numpy()
     n_genes, n_cells = data_df.shape
-    rng = np.random.default_rng(random_state)
+    rng = make_stream(random_state, rng_mode)
     use_all = n_samp_cells is None
 
     if verbose:
@@ -1065,7 +1068,11 @@ class scTenifoldKnkCUDA:
         Perturb every gene (or ``ko_genes``) separately instead of one
         experiment.  Used by :meth:`run` to dispatch.
     random_state : int
-        Seed for reproducibility.
+        Integer seed for reproducibility.
+    rng_mode : {"r", "numpy"}
+        R-compatible integer seeds by default. Use numpy for historical outputs.
+    r_numerics : bool
+        Use Rscript for the final spectral alignment. Manifold also needs RSpectra.
     qc_kws : dict, optional
         Keyword arguments forwarded to :func:`run_qc`.
     """
@@ -1098,6 +1105,8 @@ class scTenifoldKnkCUDA:
         transcriptome_wide: bool = False,
         random_state: int = DEFAULT_RANDOM_SEED,
         qc_kws: Optional[dict] = None,
+        rng_mode: str = "r",
+        r_numerics: bool = False,
     ):
         self.data = data
         if ko_genes is None:
@@ -1136,6 +1145,12 @@ class scTenifoldKnkCUDA:
         self.prior_network = prior_network
         self.check_mem = bool(check_mem)
         self.transcriptome_wide = transcriptome_wide
+        if rng_mode not in ("r", "numpy"):
+            raise ValueError("rng_mode must be 'r' or 'numpy'")
+        if r_numerics and (rng_mode != "r" or not isinstance(random_state, (int, np.integer))):
+            raise ValueError("r_numerics requires rng_mode='r' and an integer seed")
+        self.r_numerics = r_numerics
+        self.rng_mode = rng_mode
         self.random_state = random_state
         self.qc_kws = qc_kws or {}
 
@@ -1207,6 +1222,7 @@ class scTenifoldKnkCUDA:
             q=self.q,
             random_state=self.random_state,
             method=self.pc_method,
+            rng_mode=self.rng_mode,
             _packed=packed,
             prior_network=self.prior_network,
         )
@@ -1229,6 +1245,7 @@ class scTenifoldKnkCUDA:
                 tol=self.td_max_error,
                 n_decimal=self.td_n_decimal,
                 random_state=self.random_state,
+                rng_mode=self.rng_mode,
             )
         else:
             wt = tensor_decompose_mean(self.networks,
@@ -1246,6 +1263,18 @@ class scTenifoldKnkCUDA:
               f"({time.perf_counter()-t0:.1f}s)")
         _tlog(f"Network prepared in {time.perf_counter()-total:.1f}s")
         return self
+
+    def _alignment(self, ko, verbose=True):
+        if self.r_numerics:
+            from ._r_numerics import alignment
+            return alignment(self.wt_tensor, ko, self.ma_dim, self.random_state)
+        return manifold_alignment(self.wt_tensor, ko, d=self.ma_dim, verbose=verbose)
+
+    def _reference_heat(self):
+        if self.r_numerics:
+            from ._r_numerics import heat_matrix
+            return heat_matrix(self.wt_tensor, self.ma_heat_t)
+        return None
 
     def _direction_scores(self, ko_sets: List[List[str]]) -> Optional[pd.DataFrame]:
         if not self.direction:
@@ -1322,7 +1351,7 @@ class scTenifoldKnkCUDA:
             _tlog(f"Step 6/6: Heat manifold alignment (t={self.ma_heat_t})")
             distances = hk_manifold_alignment(
                 self.wt_tensor, self.qc_counts, gKO=ko_sets,
-                t=self.ma_heat_t,
+                t=self.ma_heat_t, H=self._reference_heat(),
             ).iloc[0]
             noise_level = float(
                 np.sqrt(np.finfo(float).eps) * np.max(np.abs(distances.to_numpy()))
@@ -1336,10 +1365,8 @@ class scTenifoldKnkCUDA:
                 direction=direction,
             )
         else:
-            _tlog("Step 6/6: Manifold Alignment (GPU)")
-            self.ma_result = manifold_alignment(
-                self.wt_tensor, self.ko_tensor, d=self.ma_dim
-            )
+            _tlog("Step 6/6: Manifold Alignment")
+            self.ma_result = self._alignment(self.ko_tensor)
             self.d_reg = differential_regulation(
                 self.ma_result,
                 ko_genes=self.ko_genes,
@@ -1388,7 +1415,7 @@ class scTenifoldKnkCUDA:
             t0 = time.perf_counter()
             distances = hk_manifold_alignment(
                 self.wt_tensor, self.qc_counts,
-                gKO=[[g] for g in target], t=self.ma_heat_t,
+                gKO=[[g] for g in target], t=self.ma_heat_t, H=self._reference_heat(),
             )
             _tlog(f"  -> {distances.shape} perturbation distances "
                   f"({time.perf_counter()-t0:.1f}s)")
@@ -1401,9 +1428,7 @@ class scTenifoldKnkCUDA:
             for g in iterator:
                 ko = self.wt_tensor.copy()
                 ko.loc[g, :] = 0.0
-                ma = manifold_alignment(
-                    self.wt_tensor, ko, d=self.ma_dim, verbose=False
-                )
+                ma = self._alignment(ko, verbose=False)
                 rows[g] = _ma_distance_vector(ma)
             distances = pd.DataFrame(rows).T.reindex(columns=genes)
             _tlog(f"  -> {distances.shape} perturbation distances "
@@ -1437,6 +1462,8 @@ class scTenifoldKnkCUDA:
                 "q": self.q,
                 "cpm": self.cpm,
                 "random_state": self.random_state,
+                "rng_mode": self.rng_mode,
+                "r_numerics": self.r_numerics,
                 # signed direction scores (perturbationDirections holds their sign)
                 "direction_scores": direction_scores,
             },

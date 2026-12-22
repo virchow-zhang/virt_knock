@@ -137,6 +137,7 @@ def parse_args():
                    help="Min fraction of cells expressing a gene (default: 0.01)")
     p.add_argument("--min-exp-avg", type=float, default=0.01,
                    help="Min mean expression (default: 0.01)")
+    p.add_argument("--rng-mode", choices=["r","numpy"], default="r")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--sep", default=None,
                    help="Input field separator (default: ','; tab for .tsv/.txt files)")
@@ -186,7 +187,7 @@ def build_wt_network(counts, args, prior_network=None):
         n_samp_cells=args.n_samp_cells,
         n_comp=args.n_comp,
         q=args.q_thresh,
-        random_state=args.seed,
+        random_state=args.seed, rng_mode=args.rng_mode,
         method=args.pc_method,
         prior_network=prior_network,
     )
@@ -200,7 +201,7 @@ def build_wt_network(counts, args, prior_network=None):
             gene_names=counts.index.to_numpy(),
             k=args.td_k,
             max_iter=args.td_max_iter,
-            random_state=args.seed,
+            random_state=args.seed, rng_mode=args.rng_mode,
         )
     else:
         wt = tensor_decompose_mean(networks, counts.index.to_numpy())
@@ -346,7 +347,7 @@ def main():
         n_samp_cells=args.n_samp_cells,
         n_comp=args.n_comp,
         q=args.q_thresh,
-        random_state=args.seed,
+        random_state=args.seed, rng_mode=args.rng_mode,
     )
     sc.qc_counts = qc_data
     sc.wt_tensor = wt

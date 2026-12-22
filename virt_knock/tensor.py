@@ -8,7 +8,7 @@ Port of the tensor-denoising step of scTenifoldKnk 2.0.0
 ``td_nDecimal = 3``), which delegates to scTenifoldNet's
 ``tensorDecomposition()`` (``_recon/scTenifoldNet/R/tensorDecomposition.R``).
 That function stacks the bootstrap gene-regulatory networks into a
-``(gene, gene, network)`` tensor, runs rTensor's
+``(gene, gene, network)`` tensor, runs scTenifoldNet's
 ``cpDecomposition(K = td_K, max_iter = td_maxIter, tol = td_maxError)``,
 averages the reconstructed networks over the 3rd tensor mode, divides the
 average by its largest absolute value, rounds to ``nDecimal`` decimals and
@@ -34,8 +34,8 @@ with ``A``/``B`` kept at unit column norm and the component weights
 
 followed by column normalisation of ``A``/``B`` (their norms are absorbed
 into ``C``) and a final ``lambda = ||C[:, r]||`` split.  The factors are
-initialised from ``numpy.random.default_rng(random_state).random`` so the
-result is deterministic given ``random_state``.
+initialised in column-major order from R-compatible normal variates
+for integer seeds, or NumPy uniforms in legacy mode.
 
 Each iteration costs ``O(n * g^2 * k)`` and only loops over the small
 network dimension (contiguous ``T[t]`` slices): the full reconstruction is
@@ -52,16 +52,9 @@ dense array.
 
 R parity
 --------
-The numerical result is **not bit-identical to R** and is not expected to be.
-rTensor's ``cpDecomposition`` starts from its own random initialisation
-seeded by R's RNG, so its output depends on R's RNG state; CP-ALS itself is
-only unique up to factor permutation/scale/sign and can settle in different
-local optima from different starts.  The deterministic ``random_state`` here
-therefore guarantees reproducibility of *this* implementation, not equality
-with a given R run: compare the rank-``k`` reconstructions (or the final
-averaged, rescaled, rounded network) rather than the raw factors.  For a
-tensor that is exactly rank-``k`` both implementations recover the same
-averaged network to numerical precision.
+The R stream restarts from the supplied integer independently of network
+sampling. Floating-point solver differences or locally degenerate inputs
+can still affect the reconstruction. Compare the final rounded network.
 """
 from __future__ import annotations
 
@@ -73,6 +66,7 @@ import pandas as pd
 import torch
 
 from ._device import DEVICE
+from ._rng import RStream, make_stream
 
 __all__ = ["DEVICE", "tensor_decompose_cp"]
 
@@ -217,16 +211,6 @@ def _check_gene_names(gene_names: object, n_genes: int) -> List[object]:
     return names
 
 
-def _check_random_state(random_state: object) -> np.random.Generator:
-    try:
-        return np.random.default_rng(random_state)  # type: ignore[arg-type]
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            "'random_state' must be None, an integer seed, or a "
-            f"numpy.random.Generator; got {random_state!r}"
-        ) from exc
-
-
 def _resolve_device(device: object) -> torch.device:
     if device is None:
         return DEVICE
@@ -342,6 +326,7 @@ def tensor_decompose_cp(
     random_state: Optional[Union[int, np.random.Generator]] = 42,
     verbose: bool = True,
     device: Optional[Union[str, torch.device]] = None,
+    *, rng_mode: str = "r",
 ) -> pd.DataFrame:
     """Denoise bootstrap networks with a rank-``k`` CP tensor decomposition.
 
@@ -370,7 +355,9 @@ def tensor_decompose_cp(
         Number of decimals the averaged network is rounded to, ``>= 0``.
         Default 3.
     random_state : int or numpy.random.Generator, optional
-        Seed for the deterministic factor initialisation.  Default 42.
+        Integer seed (default 42). Explicit NumPy generators keep their own stream.
+    rng_mode : {"r", "numpy"}
+        Use R normal factors or legacy NumPy uniform factors.
     verbose : bool
         Print progress lines.  Default True.
     device : str or torch.device, optional
@@ -401,7 +388,7 @@ def tensor_decompose_cp(
     max_iter = _check_int(max_iter, "max_iter", 1)
     tol = _check_float(tol, "tol", 0.0)
     n_decimal = _check_int(n_decimal, "n_decimal", 0)
-    rng = _check_random_state(random_state)
+    rng = make_stream(random_state, rng_mode)
     target_device = _resolve_device(device)
     dtype = torch.float64
 
@@ -432,9 +419,9 @@ def tensor_decompose_cp(
 
     # ── Deterministic random initialisation ────────────────────────────────
     initial = [
-        rng.random((n_genes, k), dtype=np.float64),
-        rng.random((n_genes, k), dtype=np.float64),
-        rng.random((n_networks, k), dtype=np.float64),
+        rng.normal_matrix(rows, k) if isinstance(rng, RStream)
+        else rng.random((rows, k), dtype=np.float64)
+        for rows in (n_genes, n_genes, n_networks)
     ]
     a, b, c = (
         torch.as_tensor(block, dtype=dtype, device=target_device).clone()

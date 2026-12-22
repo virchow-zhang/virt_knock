@@ -59,7 +59,7 @@ from .enrichment import (
     SPECIES_PRESETS,
 )
 
-__version__ = "0.6.2+audit.2"
+__version__ = "0.6.2+audit.3"
 __all__ = [
     # pipeline
     "run_qc",
