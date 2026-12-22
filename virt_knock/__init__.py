@@ -5,8 +5,8 @@ with native CUDA acceleration via PyTorch.
 
 Pipeline (single / multi-gene knockout):
     1. quality control and CPM normalization
-    2. PC network construction (randomized SVD on GPU)
-    3. tensor decomposition (bootstrap mean)
+    2. PC network construction (exact by default, optional randomized SVD)
+    3. tensor decomposition (CP-ALS by default, optional bootstrap mean)
     4. virtual knockout (rows of the knocked-out genes zeroed)
     5. manifold alignment (``ma_method="manifold"``) or heat-kernel manifold
        alignment (``ma_method="heat"``)
@@ -59,7 +59,7 @@ from .enrichment import (
     SPECIES_PRESETS,
 )
 
-__version__ = "0.6.2"
+__version__ = "0.6.2+audit.1"
 __all__ = [
     # pipeline
     "run_qc",

@@ -356,7 +356,7 @@ def test_transcriptome_wide_result_without_directions(data, signature):
 
 _R_DIR = Path(
     os.environ.get(
-        "SCTENIFOLDKNK_R_DIR", r"D:\deepseek harness\_recon\scTenifoldKnk"
+        "SCTENIFOLDKNK_R_DIR", Path(__file__).resolve().parents[2] / "_recon/scTenifoldKnk"
     )
 )
 _R_SCRIPT = _R_DIR / "R" / "perturbationMap.R"

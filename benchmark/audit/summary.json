@@ -1,0 +1,105 @@
+{
+  "cpu_0": {
+    "e2e_single_heat_s": 1.1335810000018682,
+    "peak_single_heat_gb": 0.0,
+    "e2e_single_manifold_s": 2.491712400005781,
+    "peak_single_manifold_gb": 0.0,
+    "e2e_tw100_s": 1.1463817000039853,
+    "peak_tw100_gb": 0.0
+  },
+  "cuda_0": {
+    "e2e_single_heat_s": 0.7519040000042878,
+    "peak_single_heat_gb": 0.262744064,
+    "e2e_single_manifold_s": 1.5757758999970974,
+    "peak_single_manifold_gb": 0.247205888,
+    "e2e_tw100_s": 0.6636885000043549,
+    "peak_tw100_gb": 0.263197696,
+    "gpu0_samples_pct": [
+      2,
+      14,
+      36,
+      29,
+      31,
+      18,
+      36,
+      38,
+      39,
+      3,
+      0,
+      0,
+      5,
+      13,
+      32,
+      43
+    ],
+    "gpu0_mean_pct": 21.1875
+  },
+  "cpu_1": {
+    "e2e_single_heat_s": 1.1389480000070762,
+    "peak_single_heat_gb": 0.0,
+    "e2e_single_manifold_s": 2.482558700008667,
+    "peak_single_manifold_gb": 0.0,
+    "e2e_tw100_s": 1.1250055999989854,
+    "peak_tw100_gb": 0.0
+  },
+  "cuda_1": {
+    "e2e_single_heat_s": 0.5655090999935055,
+    "peak_single_heat_gb": 0.262744064,
+    "e2e_single_manifold_s": 1.5157432999985758,
+    "peak_single_manifold_gb": 0.247205888,
+    "e2e_tw100_s": 0.6189981999923475,
+    "peak_tw100_gb": 0.263197696,
+    "gpu0_samples_pct": [
+      21,
+      7,
+      47,
+      45,
+      13,
+      46,
+      45,
+      33,
+      0,
+      0,
+      0,
+      0,
+      5,
+      38,
+      47
+    ],
+    "gpu0_mean_pct": 23.133333333333333
+  },
+  "cpu_2": {
+    "e2e_single_heat_s": 1.1287936000007903,
+    "peak_single_heat_gb": 0.0,
+    "e2e_single_manifold_s": 2.442471000002115,
+    "peak_single_manifold_gb": 0.0,
+    "e2e_tw100_s": 1.1375797999935457,
+    "peak_tw100_gb": 0.0
+  },
+  "cuda_2": {
+    "e2e_single_heat_s": 0.5683155000006082,
+    "peak_single_heat_gb": 0.262744064,
+    "e2e_single_manifold_s": 1.523013300000457,
+    "peak_single_manifold_gb": 0.247205888,
+    "e2e_tw100_s": 0.5811553000094136,
+    "peak_tw100_gb": 0.263197696,
+    "gpu0_samples_pct": [
+      20,
+      5,
+      45,
+      48,
+      45,
+      40,
+      39,
+      40,
+      34,
+      0,
+      0,
+      0,
+      5,
+      47,
+      47
+    ],
+    "gpu0_mean_pct": 27.666666666666668
+  }
+}

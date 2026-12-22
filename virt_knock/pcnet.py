@@ -53,7 +53,7 @@ _DOUBLE_XMIN = float(np.finfo(np.float64).tiny)
 
 #: Default torch device, mirroring :mod:`virt_knock.core`.
 if torch is not None:
-    DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    from ._device import DEVICE
 else:  # pragma: no cover - defensive
     DEVICE = None
 

@@ -7,6 +7,13 @@
 
 GPU-accelerated implementation of the **scTenifoldKnk** algorithm (Osorio et al., *Patterns*, 2022) for predicting gene function via single-cell gene regulatory network perturbation.
 
+> **Local audit build 0.6.2+audit.1**. CP-ALS uses float64 on both devices.
+> Its dense tensor requires 8 × networks × genes² bytes before workspace.
+> Directed alignment uses a general dense eigensolver, which can involve CPU work.
+> Complex modes are projected to real parts as in R. Their phases and degenerate
+> eigenspaces may vary across solvers. Earlier benchmarks below predate this change.
+> See [audit notes](AUDIT.md) for measurements and limitations.
+
 > **v0.6.2 — device-tensor API**: the heat kernel, log-CPM statistics and hk-alignment distances can stay in float64 on the GPU (`heat_kernel(return_tensor=True)`, `hk_manifold_alignment(H=<tensor>, return_tensor=True)`), removing the last host round trip. Everything from 0.6.1 and 0.5 remains.
 > GPU acceleration for PC network construction, CP-ALS, manifold alignment, the heat kernel and the direction kernel. Scales to large scRNA-seq matrices on a single GPU (CPU fallback).
 
@@ -125,32 +132,20 @@ python benchmark/bench_v100.py --device cuda \
 
 ## Installation
 
-```bash
-# Requires PyTorch with CUDA (see https://pytorch.org)
-pip install torch --index-url https://download.pytorch.org/whl/cu126
-
-# On an older driver / V100 with CUDA 11.x drivers, use the CUDA 11.8 build:
-# pip install torch==2.6.0+cu118 --index-url https://download.pytorch.org/whl/cu118
-
-# Install virt_knock with enrichment support
-pip install "virt_knock[enrich] @ git+https://github.com/virchow-zhang/virt_knock.git"
-
-# With perturbation-map plotting
-pip install "virt_knock[enrich,plot] @ git+https://github.com/virchow-zhang/virt_knock.git"
-
-# Minimal install (no enrichment / plotting)
-pip install git+https://github.com/virchow-zhang/virt_knock.git
-```
-
-Or from source:
+Install this checkout from the directory containing `pyproject.toml`. An unpinned
+GitHub install currently resolves to the older master branch. The upstream
+`feat/sctenifoldknk-2.0` branch is the base for this local patch.
 
 ```bash
-git clone https://github.com/virchow-zhang/virt_knock.git
-cd virt_knock
-pip install -e ".[enrich,plot]"
+python -m pip install .
+# Optional extras
+python -m pip install ".[enrich,plot]"
 ```
 
-The package runs on CPU when CUDA is unavailable (slower for large networks).
+Set `VIRT_KNOCK_DEVICE=cpu` or `VIRT_KNOCK_DEVICE=cuda` before importing
+the package. The default is automatic selection. An explicit unavailable
+device raises an error. Existing per-function CUDA fallbacks may still
+run individual operations on the CPU.
 
 ## Quick Start
 

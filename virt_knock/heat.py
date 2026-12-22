@@ -28,13 +28,13 @@ the same ``numpy`` fallback.
 """
 from __future__ import annotations
 
-import os
-import warnings
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 import torch
+
+from ._device import DEVICE
 
 __all__ = [
     "DEVICE",
@@ -48,25 +48,6 @@ __all__ = [
 
 _Matrix = Union[np.ndarray, pd.DataFrame]
 _Stats = Dict[str, Any]
-
-
-def _select_device() -> torch.device:
-    """Pick the torch device, honouring the VIRT_KNOCK_DEVICE env override."""
-    override = os.environ.get("VIRT_KNOCK_DEVICE", "").strip()
-    if override:
-        try:
-            return torch.device(override)
-        except (RuntimeError, ValueError) as exc:  # pragma: no cover - misconfig
-            warnings.warn(
-                f"Ignoring invalid VIRT_KNOCK_DEVICE={override!r}: {exc}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-
-#: Torch device used for the eigendecomposition (CUDA when available).
-DEVICE = _select_device()
 
 
 # ─── Small validation / conversion helpers ──────────────────────────────────

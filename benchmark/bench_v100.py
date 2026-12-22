@@ -36,10 +36,19 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-import os
-
 # Must be set before numpy/torch load their OpenMP runtimes.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+# The library resolves its device at import time. Hide CUDA on a CPU
+# benchmark even for third-party routines that choose their own device.
+if __name__ == "__main__":
+    early = argparse.ArgumentParser(add_help=False)
+    early.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    requested = early.parse_known_args()[0].device
+    if requested == "cpu" or (requested == "auto" and os.getenv("VIRT_KNOCK_DEVICE", "").strip().lower() == "cpu"):
+        os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+    if requested != "auto":
+        os.environ["VIRT_KNOCK_DEVICE"] = requested
 
 import numpy as np
 import pandas as pd
@@ -299,6 +308,7 @@ def bench_size(args, device, n_genes, data=None):
                            remove_outlier_cells=True, max_mt_ratio=None,
                            min_percent=args.min_percent,
                            min_exp_avg=0.0, min_exp_sum=0.0)
+        result["start_e2e"] = time.time()
         for method in ("heat", "manifold"):
             sc = scTenifoldKnkCUDA(
                 data, ko_genes=[all_genes[0]], n_nets=args.n_nets,
@@ -308,9 +318,9 @@ def bench_size(args, device, n_genes, data=None):
                 td_max_iter=args.td_max_iter, random_state=args.seed,
                 qc_kws=qc_kws_full,
             )
-            t0 = time.perf_counter()
-            sc.run()
-            result[f"e2e_single_{method}_s"] = time.perf_counter() - t0
+            _, elapsed, peak = timed(device, sc.run)
+            result[f"e2e_single_{method}_s"] = elapsed
+            result[f"peak_single_{method}_gb"] = peak
             print(f"    single knockout, {method}: "
                   f"{_fmt(result[f'e2e_single_{method}_s'])}")
 
@@ -321,12 +331,13 @@ def bench_size(args, device, n_genes, data=None):
             td_k=args.td_k, td_max_iter=args.td_max_iter,
             random_state=args.seed, qc_kws=qc_kws_full,
         )
-        t0 = time.perf_counter()
-        tw = sc.run_transcriptome_wide(
-            target_genes=all_genes[:min(100, len(all_genes))])
-        result["e2e_tw100_s"] = time.perf_counter() - t0
+        tw, elapsed, peak = timed(device, lambda: sc.run_transcriptome_wide(
+            target_genes=all_genes[:min(100, len(all_genes))]))
+        result["e2e_tw100_s"] = elapsed
+        result["peak_tw100_gb"] = peak
         print(f"    transcriptome-wide, 100 knockouts: "
               f"{_fmt(result['e2e_tw100_s'])}")
+        result["end_e2e"] = time.time()
         del tw
 
     del qc_data, cpm_data, data, wt
@@ -352,6 +363,7 @@ def device_info(device):
     info = {
         "device": str(device),
         "platform": platform.platform(),
+        "torch_threads": torch.get_num_threads(),
         "python": platform.python_version(),
         "torch": torch.__version__,
         "cuda_available": torch.cuda.is_available(),
@@ -466,7 +478,12 @@ def main():
     parser.add_argument("--output", default="benchmark/results")
     args = parser.parse_args()
 
-    device = resolve_device(args.device)
+    from virt_knock import core, heat, pcnet, tensor
+    device = core.DEVICE if args.device == "auto" else resolve_device(args.device)
+    if any(mod.DEVICE != device for mod in (core, heat, pcnet, tensor)):
+        raise RuntimeError("Benchmark device does not match library device")
+    if device.type == "cpu" and torch.cuda.is_available():
+        raise RuntimeError("CPU benchmark requires CUDA isolation")
     info = device_info(device)
     print("=" * 72)
     print("  virt_knock benchmark")

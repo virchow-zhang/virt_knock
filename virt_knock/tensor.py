@@ -47,7 +47,7 @@ is evaluated from the small ``n x k`` matrix ``M3`` and ``k x k`` Gram
 matrices via ``<T, T_hat>`` and ``||T_hat||^2``, so convergence monitoring is
 free.  Iteration stops when the fit improvement drops below ``tol`` or after
 ``max_iter`` sweeps.  Memory is dominated by the tensor itself (``g**2 * n``
-items: float64 on CPU, float32 on CUDA), the same asymptotic footprint as R's
+items: float64 on CPU and CUDA), the same asymptotic footprint as R's
 dense array.
 
 R parity
@@ -65,38 +65,19 @@ averaged network to numerical precision.
 """
 from __future__ import annotations
 
-import os
 import time
-import warnings
 from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 import torch
 
+from ._device import DEVICE
+
 __all__ = ["DEVICE", "tensor_decompose_cp"]
 
 _Matrix = Union[np.ndarray, pd.DataFrame]
 _Networks = Sequence[_Matrix]
-
-
-def _select_device() -> torch.device:
-    """Pick the torch device, honouring the VIRT_KNOCK_DEVICE env override."""
-    override = os.environ.get("VIRT_KNOCK_DEVICE", "").strip()
-    if override:
-        try:
-            return torch.device(override)
-        except (RuntimeError, ValueError) as exc:  # pragma: no cover - misconfig
-            warnings.warn(
-                f"Ignoring invalid VIRT_KNOCK_DEVICE={override!r}: {exc}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-
-#: Torch device used by default (CUDA when available; override with env var).
-DEVICE = _select_device()
 
 
 # ─── Validation helpers ─────────────────────────────────────────────────────
@@ -338,7 +319,7 @@ def tensor_decompose_cp(
         Print progress lines.  Default True.
     device : str or torch.device, optional
         Torch device; defaults to :data:`DEVICE` (CUDA when available).
-        Float64 is used on CPU and float32 on CUDA.
+        Float64 is used on both CPU and CUDA.
 
     Returns
     -------
@@ -366,7 +347,7 @@ def tensor_decompose_cp(
     n_decimal = _check_int(n_decimal, "n_decimal", 0)
     rng = _check_random_state(random_state)
     target_device = _resolve_device(device)
-    dtype = torch.float32 if target_device.type == "cuda" else torch.float64
+    dtype = torch.float64
 
     # ── Build the (n_networks, g, g) tensor on the device ──────────────────
     # Stored as (n, g, g) rather than (g, g, n): the per-network slice T[t]
@@ -375,10 +356,7 @@ def tensor_decompose_cp(
         (n_networks, n_genes, n_genes), dtype=dtype, device=target_device
     )
     for index, matrix in enumerate(matrices):
-        if dtype == torch.float64:
-            host = np.asarray(matrix, dtype=np.float64)
-        else:
-            host = np.asarray(matrix, dtype=np.float32)
+        host = np.asarray(matrix, dtype=np.float64)
         if not host.flags.writeable:
             host = host.copy()
         tensor[index] = torch.as_tensor(host, dtype=dtype, device=target_device)

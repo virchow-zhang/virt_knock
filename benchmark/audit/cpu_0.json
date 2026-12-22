@@ -1,0 +1,73 @@
+{
+  "info": {
+    "device": "cpu",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "torch_threads": 8,
+    "python": "3.13.9",
+    "torch": "2.12.0+cu126",
+    "cuda_available": false
+  },
+  "config": {
+    "device": "cpu",
+    "genes": [
+      1000
+    ],
+    "cells": 5000,
+    "n_nets": 3,
+    "n_samp_cells": 500,
+    "n_comp": 3,
+    "q": 0.9,
+    "td_k": 3,
+    "td_max_iter": 1000,
+    "heat_t": 10.0,
+    "direction_t": 5.0,
+    "min_lib_size": 1000,
+    "min_percent": 0.05,
+    "top_genes": 0,
+    "seed": 42,
+    "matrix": null,
+    "sep": ",",
+    "transpose": false,
+    "skip_randomized": true,
+    "e2e": true,
+    "e2e_max_genes": 1500,
+    "output": "..\\measure\\cpu_0"
+  },
+  "sizes": [
+    {
+      "n_genes": 1000,
+      "n_cells": 5000,
+      "synthetic_s": 0.25695910000649747,
+      "qc_s": 0.05389489998924546,
+      "cpm_s": 0.012470999994548038,
+      "n_genes_qc": 1000,
+      "n_cells_qc": 4924,
+      "pc_exact_total_s": 0.7150682999927085,
+      "pc_exact_per_net_s": 0.2383560999975695,
+      "pc_exact_peak_gb": 0.0,
+      "cp_s": 0.0343944000051124,
+      "cp_fit": 0.5469020783764718,
+      "cp_peak_gb": 0.0,
+      "td_k": 3,
+      "heat_kernel_s": 0.05549129999417346,
+      "heat_kernel_peak_gb": 0.0,
+      "hk_all_knockouts_s": 0.10117140000511426,
+      "hk_all_knockouts_peak_gb": 0.0,
+      "hk_distances_shape": [
+        1000,
+        1000
+      ],
+      "direction_all_knockouts_s": 0.193033599993214,
+      "direction_all_knockouts_peak_gb": 0.0,
+      "start_e2e": 1797919324.8769817,
+      "e2e_single_heat_s": 1.1335810000018682,
+      "peak_single_heat_gb": 0.0,
+      "e2e_single_manifold_s": 2.491712400005781,
+      "peak_single_manifold_gb": 0.0,
+      "e2e_tw100_s": 1.1463817000039853,
+      "peak_tw100_gb": 0.0,
+      "end_e2e": 1797919329.9402363
+    }
+  ],
+  "matmul": null
+}

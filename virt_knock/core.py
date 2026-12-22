@@ -5,8 +5,7 @@ This module implements the scTenifoldKnk 2.0 workflow:
 
 1. quality control and CPM normalization
 2. principal-component (PC) gene regulatory networks, one per cell subsample
-3. tensor decomposition (bootstrap mean; the original CP decomposition is
-   approximated by the element-wise mean for efficiency)
+3. CP decomposition (optional legacy mean without low-rank denoising)
 4. virtual knockout: the rows of the knocked-out genes are set to zero
 5. manifold alignment (``ma_method="manifold"``) or heat-kernel manifold
    alignment (``ma_method="heat"``, scTenifoldKnk >= 2.0)
@@ -32,6 +31,8 @@ import pandas as pd
 import torch
 from scipy import stats
 
+from ._device import DEVICE
+
 if TYPE_CHECKING:  # avoid import cycles at runtime
     from .perturbation import TranscriptomeWideResult
 
@@ -48,7 +49,6 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 # ─── Global defaults ─────────────────────────────────────────────────────────
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 DTYPE = torch.float32
 
 # PC network parameters
@@ -370,7 +370,7 @@ def build_pc_networks(
         label = "ALL" if use_all else str(n_samp_cells)
         _tlog(f"Building {n_nets} PC networks ({n_genes} genes, {label} cells)")
         if DEVICE.type == "cuda":
-            p = torch.cuda.get_device_properties(0)
+            p = torch.cuda.get_device_properties(DEVICE)
             print(f"  Device: {DEVICE}  |  {p.name}  |  {p.total_memory/1e9:.1f} GB")
 
     networks = []
@@ -424,8 +424,7 @@ def tensor_decompose_mean(
 ) -> pd.DataFrame:
     """Average bootstrap networks into a single WT tensor.
 
-    Equivalent to the scTenifoldKnk CP-reconstruction averaged across
-    the 3rd dimension, simplified to the element-wise mean for efficiency.
+    Legacy alternative that skips CP reconstruction and low-rank denoising.
     """
     if verbose:
         _tlog(f"Averaging {len(networks)} networks -> WT tensor")
@@ -482,7 +481,7 @@ def manifold_alignment(
     tol: float = 1e-8,
     verbose: bool = True,
 ) -> pd.DataFrame:
-    """Laplacian eigenmaps manifold alignment (GPU ``torch.eigh``).
+    """Laplacian eigenmaps with a general eigensolver for directed inputs.
 
     Parameters
     ----------
@@ -502,8 +501,12 @@ def manifold_alignment(
     if not shared:
         raise ValueError("No shared genes between WT and KO tensors")
 
-    X = X_df.loc[shared, shared].values.astype(np.float64)
-    Y = Y_df.loc[shared, shared].values.astype(np.float64)
+    # Fix the basis ordering before solving. For complex conjugate pairs
+    # the phase of the eigenvectors can depend on the input permutation.
+    order = np.argsort([str(label) for label in shared], kind="stable")
+    labels = [shared[i] for i in order]
+    X = X_df.loc[labels, labels].values.astype(np.float64)
+    Y = Y_df.loc[labels, labels].values.astype(np.float64)
     n = len(shared)
 
     L = np.eye(n, dtype=np.float64)
@@ -518,19 +521,24 @@ def manifold_alignment(
         _tlog(f"Eigendecomposition ({2*n}x{2*n}) on {DEVICE} ...")
 
     W_t = torch.from_numpy(W).to(DEVICE)
-    evals, evecs = torch.linalg.eigh(W_t)
-    evals, evecs = evals.cpu().numpy(), evecs.cpu().numpy()
-
-    valid = evals >= tol
-    evals, evecs = evals[valid], evecs[:, valid]
-    evecs = evecs[:, np.argsort(evals)]
-    d_actual = min(d, evecs.shape[1])
+    if np.array_equal(W, W.T):
+        evals, evecs = torch.linalg.eigh(W_t)
+    else:
+        # scTenifoldNet 1.4.3 selects the smallest real parts of the
+        # eigenvalues and uses the real parts of the right eigenvectors.
+        evals, evecs = torch.linalg.eig(W_t)
+        evals, evecs = evals.real, evecs.real
+    valid = torch.where(evals > tol)[0]
+    selected = valid[torch.argsort(evals[valid], stable=True)[:d]]
+    d_actual = selected.numel()
+    restore = np.argsort(order)
+    evecs = evecs.index_select(1, selected).cpu().numpy()[np.r_[restore, n + restore]]
 
     x_lbl = [f"X_{g}" for g in shared]
     y_lbl = [f"Y_{g}" for g in shared]
     cols = [f"NLMA_{i+1}" for i in range(d_actual)]
 
-    return pd.DataFrame(evecs[:, :d_actual], index=x_lbl + y_lbl, columns=cols)
+    return pd.DataFrame(evecs, index=x_lbl + y_lbl, columns=cols)
 
 
 # ─── 7. Differential Regulation ─────────────────────────────────────────────
