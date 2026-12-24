@@ -43,11 +43,6 @@ try:
 except ImportError:
     _HAS_TQDM = False
 
-# Numerical libraries routinely emit RuntimeWarnings on degenerate inputs
-# (zero variance, empty matrices); keep those quiet but never mute the
-# UserWarnings that flag real analysis problems (e.g. all-noise p-values).
-warnings.filterwarnings("ignore", category=RuntimeWarning)
-
 # ─── Global defaults ─────────────────────────────────────────────────────────
 
 DTYPE = torch.float32
@@ -207,9 +202,11 @@ def cpm_normalize(df: pd.DataFrame) -> pd.DataFrame:
 
 def _standardize(X_t: torch.Tensor) -> torch.Tensor:
     """(cells, genes) -> zero mean, unit variance."""
+    if X_t.shape[0] <= 1:
+        return torch.zeros_like(X_t)
     means = X_t.mean(dim=0, keepdim=True)
     stds = X_t.std(dim=0, keepdim=True)
-    stds[stds == 0] = 1.0
+    stds = torch.where(~torch.isfinite(stds) | (stds == 0), torch.ones_like(stds), stds)
     return (X_t - means) / stds
 
 
@@ -220,7 +217,7 @@ def _make_one_pc_network(
     q: float = Q_THRESH,
     scale_scores: bool = True,
     symmetric: bool = False,
-    random_state: int = DEFAULT_RANDOM_SEED,
+    random_state: Optional[int] = DEFAULT_RANDOM_SEED,
     prior_network=None,
 ) -> np.ndarray:
     """Build a single PC network on GPU via batched randomized-SVD regression.
@@ -238,8 +235,12 @@ def _make_one_pc_network(
     X = torch.from_numpy(data_np.T.astype(np.float32)).to(DEVICE)
     X_std = _standardize(X)
 
-    torch.manual_seed(random_state)
-    omega = torch.randn(n_genes, r, device=DEVICE, dtype=DTYPE)
+    gen = torch.Generator(device=DEVICE)
+    if random_state is not None:
+        gen.manual_seed(int(random_state) & 0xFFFFFFFFFFFFFFFF)
+    else:
+        gen.seed()
+    omega = torch.randn(n_genes, r, generator=gen, device=DEVICE, dtype=DTYPE)
     X_omega = X_std @ omega
 
     A = torch.zeros(n_genes, n_genes, device=DEVICE, dtype=DTYPE)
@@ -281,7 +282,8 @@ def _make_one_pc_network(
 
     A_np = A.cpu().numpy()
     del A, X, X_std, X_omega, omega
-    torch.cuda.empty_cache()
+    if DEVICE.type == "cuda":
+        torch.cuda.empty_cache()
 
     if symmetric:
         A_np = (A_np + A_np.T) / 2
@@ -292,9 +294,11 @@ def _make_one_pc_network(
             A_np = A_np / vmax
 
     if prior_network is not None:
-        from .prior import apply_prior_filter, build_prior_matrix
+        from .prior import apply_prior_filter, parse_prior_edges
 
-        prior_counts = build_prior_matrix(prior_network, list(gene_names))
+        prior_counts = (prior_network if isinstance(prior_network, np.ndarray)
+                        and prior_network.shape == A_np.shape
+                        else parse_prior_edges(prior_network, list(gene_names)))
         A_np = apply_prior_filter(A_np, q, prior_counts)
     elif 0 < q < 1:
         # R pcNet treats q <= 0 or q >= 1 as "do not filter"
@@ -312,7 +316,7 @@ def build_pc_networks(
     q: float = Q_THRESH,
     symmetric: bool = False,
     scale_scores: bool = True,
-    random_state: int = DEFAULT_RANDOM_SEED,
+    random_state: Optional[Union[int, np.random.Generator]] = DEFAULT_RANDOM_SEED,
     replace: bool = True,
     method: str = "exact",
     prior_network=None,
@@ -340,8 +344,8 @@ def build_pc_networks(
         Force symmetric adjacency.
     scale_scores : bool
         Normalise by max absolute weight.
-    random_state : int
-        Integer seed for reproducibility.
+    random_state : int, numpy.random.Generator or None
+        Seed or generator for reproducibility.
     rng_mode : {"r", "numpy"}
         R-compatible integer seeds by default. Use numpy for historical outputs.
     replace : bool
@@ -367,8 +371,20 @@ def build_pc_networks(
         raise ValueError("'method' must be 'exact' or 'randomized'")
     gene_names = data_df.index.to_numpy()
     n_genes, n_cells = data_df.shape
+    if n_cells < 1:
+        raise ValueError("data_df must contain at least one cell (column)")
     rng = make_stream(random_state, rng_mode)
     use_all = n_samp_cells is None
+    is_int_seed = (
+        isinstance(random_state, (int, np.integer))
+        and not isinstance(random_state, (bool, np.bool_))
+    )
+
+    cached_prior = prior_network
+    if prior_network is not None:
+        from .prior import parse_prior_edges
+
+        cached_prior = parse_prior_edges(prior_network, list(gene_names))
 
     if verbose:
         label = "ALL" if use_all else str(n_samp_cells)
@@ -403,15 +419,17 @@ def build_pc_networks(
                 n_comp=n_comp, q=q,
                 scale_scores=scale_scores, symmetric=symmetric,
                 gene_names=gene_names,
-                prior_network=prior_network, _packed=_packed,
+                prior_network=cached_prior, _packed=_packed,
             )
         else:
+            net_seed = (int(random_state) + net_i if is_int_seed
+                        else int(rng.integers(0, 2**31 - 1)))
             net = _make_one_pc_network(
                 data_sub.astype(np.float32), gene_names,
                 n_comp=n_comp, q=q,
                 scale_scores=scale_scores, symmetric=symmetric,
-                random_state=random_state + net_i,
-                prior_network=prior_network,
+                random_state=net_seed,
+                prior_network=cached_prior,
             )
         networks.append(net)
         nnz = net.nnz if hasattr(net, "nnz") else np.count_nonzero(net)
@@ -434,16 +452,27 @@ def tensor_decompose_mean(
     """Average bootstrap networks into a single WT tensor.
 
     Legacy alternative that skips CP reconstruction and low-rank denoising.
+    Accumulates in place and supports sparse CSR inputs without stacking a
+    full 3-D array in host memory.
     """
+    if not networks:
+        raise ValueError("'networks' must contain at least one network")
     if verbose:
         _tlog(f"Averaging {len(networks)} networks -> WT tensor")
 
-    stacked = np.stack(networks, axis=-1)
-    out = stacked.mean(axis=-1)
-    vmax = np.max(np.abs(out))
-    if vmax > 0:
-        out = out / vmax
-    del stacked
+    n_rows, n_cols = networks[0].shape
+    out = np.zeros((n_rows, n_cols), dtype=np.float64)
+    for net in networks:
+        if hasattr(net, "toarray"):
+            for start in range(0, n_rows, 2048):
+                stop = min(start + 2048, n_rows)
+                out[start:stop] += net[start:stop].toarray()
+        else:
+            out += np.asarray(net, dtype=np.float64)
+    out /= float(len(networks))
+    vmax = float(np.max(np.abs(out))) if out.size else 0.0
+    if vmax > 0.0:
+        out /= vmax
     return pd.DataFrame(out, index=gene_names, columns=gene_names)
 
 
@@ -485,7 +514,7 @@ def virtual_knockout(
 
 def _partial_alignment(X, Y, d, tol):
     """Apply the original directed Laplacian without forming a 2n-square array."""
-    from scipy.sparse.linalg import LinearOperator, eigs
+    from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, LinearOperator, eigs
     n = len(X)
     mu = .9 * ((X.sum() + n*n) + (Y.sum() + n*n)) / (2*n)
     x = torch.as_tensor(np.ascontiguousarray(X), dtype=torch.float64, device=DEVICE)
@@ -500,20 +529,38 @@ def _partial_alignment(X, Y, d, tol):
         return torch.cat((first, second)).cpu().numpy()
 
     op = LinearOperator((2*n, 2*n), matvec=apply, dtype=np.float64)
-    # As in RSpectra, request twice the embedding dimension. A fixed start
-    # preserves reproducibility. Do not accept partially converged results.
+    # As in RSpectra, request twice the embedding dimension first; retry once
+    # with a slightly larger Krylov target if ARPACK struggles on clustered modes.
     v0 = np.random.RandomState(0).standard_normal(2*n)
-    vals, vecs = eigs(op, k=2*d, which="SR", tol=0., v0=v0)
-    valid = np.flatnonzero(vals.real > tol)
-    if len(valid) < d:
-        raise RuntimeError("Insufficient nonzero eigenmodes for alignment")
-    chosen = valid[np.argsort(vals.real[valid], kind="stable")[:d]]
-    for i in chosen:
-        v = vecs[:, i]
-        residual = apply(v.real) + 1j * apply(v.imag) - vals[i]*v
-        if not np.linalg.norm(residual) <= 1e-10 * max(1., abs(vals[i])):
-            raise RuntimeError("Directed eigenpair failed residual check")
-    return vecs[:, chosen].real.copy()
+    candidates = [2 * d]
+    retry_k = min(2 * n - 2, max(2 * d + 2, 3 * d))
+    if retry_k > 2 * d:
+        candidates.append(retry_k)
+
+    last_err = None
+    for k_req in candidates:
+        try:
+            vals, vecs = eigs(op, k=k_req, which="SR", tol=0., v0=v0)
+        except (ArpackNoConvergence, ArpackError) as exc:
+            last_err = exc
+            continue
+        valid = np.flatnonzero(vals.real > tol)
+        if len(valid) < d:
+            last_err = RuntimeError("Insufficient nonzero eigenmodes for alignment")
+            continue
+        chosen = valid[np.argsort(vals.real[valid], kind="stable")[:d]]
+        failed_residual = False
+        for i in chosen:
+            v = vecs[:, i]
+            residual = apply(v.real) + 1j * apply(v.imag) - vals[i]*v
+            if not np.linalg.norm(residual) <= 1e-10 * max(1., abs(vals[i])):
+                failed_residual = True
+                break
+        if failed_residual:
+            last_err = RuntimeError("Directed eigenpair failed residual check")
+            continue
+        return vecs[:, chosen].real.copy()
+    raise RuntimeError(str(last_err or "Directed partial eigensolve failed"))
 
 
 def _dense_alignment(X, Y, d, tol, verbose):
@@ -538,6 +585,8 @@ def _dense_alignment(X, Y, d, tol, verbose):
         evals, evecs = torch.linalg.eig(W_t)
         evals, evecs = evals.real, evecs.real
     valid = torch.where(evals > tol)[0]
+    if int(valid.numel()) < d:
+        raise RuntimeError("Insufficient nonzero eigenmodes for alignment")
     selected = valid[torch.argsort(evals[valid], stable=True)[:d]]
     return evecs.index_select(1, selected).cpu().numpy()
 
@@ -1108,6 +1157,11 @@ class scTenifoldKnkCUDA:
         rng_mode: str = "r",
         r_numerics: bool = False,
     ):
+        if isinstance(data, pd.DataFrame) and data.index.has_duplicates:
+            raise ValueError(
+                "Input expression matrix 'data' must not contain duplicate "
+                "gene names in its index"
+            )
         self.data = data
         if ko_genes is None:
             self.ko_genes: List[str] = []
@@ -1147,8 +1201,16 @@ class scTenifoldKnkCUDA:
         self.transcriptome_wide = transcriptome_wide
         if rng_mode not in ("r", "numpy"):
             raise ValueError("rng_mode must be 'r' or 'numpy'")
-        if r_numerics and (rng_mode != "r" or not isinstance(random_state, (int, np.integer))):
-            raise ValueError("r_numerics requires rng_mode='r' and an integer seed")
+        if r_numerics and (
+            rng_mode != "r"
+            or isinstance(random_state, (bool, np.bool_))
+            or not isinstance(random_state, (int, np.integer))
+            or not (-2147483647 <= int(random_state) <= 2147483647)
+        ):
+            raise ValueError(
+                "r_numerics requires rng_mode='r' and a 32-bit integer seed "
+                "in [-2147483647, 2147483647]"
+            )
         self.r_numerics = r_numerics
         self.rng_mode = rng_mode
         self.random_state = random_state
@@ -1187,6 +1249,17 @@ class scTenifoldKnkCUDA:
         self.qc_counts = run_qc(self.data, **self.qc_kws)
         _tlog(f"  -> {self.qc_counts.shape[0]} genes x "
               f"{self.qc_counts.shape[1]} cells ({time.perf_counter()-t0:.1f}s)")
+
+        if self.qc_counts.shape[1] == 0:
+            raise ValueError(
+                "No cells remained after quality control; relax min_lib_size, "
+                "max_mt_ratio or remove_outlier_cells"
+            )
+        if self.qc_counts.shape[0] <= self.n_comp:
+            raise ValueError(
+                f"Too few genes remained after quality control "
+                f"({self.qc_counts.shape[0]}) for n_comp={self.n_comp}"
+            )
 
         if self.ko_genes:
             missing = [g for g in self.ko_genes if g not in self.qc_counts.index]
@@ -1417,10 +1490,16 @@ class scTenifoldKnkCUDA:
                 self.wt_tensor, self.qc_counts,
                 gKO=[[g] for g in target], t=self.ma_heat_t, H=self._reference_heat(),
             )
+            max_dist = np.max(np.abs(distances.to_numpy(dtype=float)), axis=1) if distances.size else np.zeros(len(target))
+            noise_levels = pd.Series(
+                np.sqrt(np.finfo(float).eps) * max_dist,
+                index=target,
+            )
             _tlog(f"  -> {distances.shape} perturbation distances "
                   f"({time.perf_counter()-t0:.1f}s)")
         else:
             rows = {}
+            ma_noises = {}
             iterator = target
             if _HAS_TQDM:
                 iterator = tqdm(target, desc="  Perturbing genes", unit="gene")
@@ -1429,8 +1508,14 @@ class scTenifoldKnkCUDA:
                 ko = self.wt_tensor.copy()
                 ko.loc[g, :] = 0.0
                 ma = self._alignment(ko, verbose=False)
+                ma_vals = ma.to_numpy(dtype=float)
+                ma_noises[g] = (
+                    float(np.sqrt(np.finfo(float).eps) * np.max(np.abs(ma_vals)))
+                    if ma_vals.size else 0.0
+                )
                 rows[g] = _ma_distance_vector(ma)
             distances = pd.DataFrame(rows).T.reindex(columns=genes)
+            noise_levels = pd.Series(ma_noises).reindex(target)
             _tlog(f"  -> {distances.shape} perturbation distances "
                   f"({time.perf_counter()-t0:.1f}s)")
 
@@ -1466,6 +1551,8 @@ class scTenifoldKnkCUDA:
                 "r_numerics": self.r_numerics,
                 # signed direction scores (perturbationDirections holds their sign)
                 "direction_scores": direction_scores,
+                # per-knockout floating-point noise thresholds matching single-KO runs
+                "noise_levels": noise_levels,
             },
         )
         _tlog(f"Total: {time.perf_counter()-total:.1f}s")

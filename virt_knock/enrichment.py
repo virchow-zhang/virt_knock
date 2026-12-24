@@ -128,6 +128,10 @@ def run_gsea_prerank(
     # Build preranked list: gene → Z-score
     prerank = dreg_df.set_index("Gene")["Z"].dropna().sort_values(ascending=False)
     prerank = prerank[~prerank.index.duplicated(keep="first")]
+    if prerank.empty:
+        if verbose:
+            print("\n  [GSEA] Skipped -- no finite Z-scores available for ranking.")
+        return {}
 
     if verbose:
         print(f"\n  [GSEA] Preranked {len(prerank)} genes "
@@ -154,7 +158,8 @@ def run_gsea_prerank(
                 verbose=False,
             )
             results[lib] = pre_res
-            n_sig = (pre_res.res2d['FDR q-val'] < 0.25).sum()
+            fdr_vals = pd.to_numeric(pre_res.res2d["FDR q-val"], errors="coerce")
+            n_sig = int((fdr_vals < 0.25).sum())
             if verbose:
                 print(f"OK ({n_sig}/{len(pre_res.res2d)} sig, "
                       f"{time.perf_counter()-t0:.1f}s)")
@@ -216,7 +221,8 @@ def run_ora_enrichr(
                 verbose=False,
             )
             results[lib] = enr
-            n_sig = (enr.results['Adjusted P-value'] < 0.05).sum()
+            adjp_vals = pd.to_numeric(enr.results["Adjusted P-value"], errors="coerce")
+            n_sig = int((adjp_vals < 0.05).sum())
             if verbose:
                 print(f"OK ({n_sig}/{len(enr.results)} sig, "
                       f"{time.perf_counter()-t0:.1f}s)")
@@ -274,10 +280,7 @@ def run_enrichment_all(
 
     # Determine adjusted p-value column
     adjp_col = "adjusted_p-value"
-    if adjp_col not in dreg_df.columns and "adjusted_p-value" not in dreg_df.columns:
-        adjp_col = "adjusted_p-value"
     if adjp_col not in dreg_df.columns:
-        # Try common variants
         for col in dreg_df.columns:
             if "adjusted" in col.lower() or "adj" in col.lower():
                 adjp_col = col
@@ -302,7 +305,7 @@ def run_enrichment_all(
         p_col = "p-value"
         if p_col not in dreg_df.columns:
             for col in dreg_df.columns:
-                if "p-value" in col.lower() or col == "p-value":
+                if "p-value" in col.lower():
                     p_col = col
                     break
         sig_genes = dreg_df[dreg_df[p_col] < 0.05]["Gene"].dropna().tolist()
@@ -339,13 +342,14 @@ def _print_top_enrichment(out_dir: str, gsea_libraries=None, ora_libraries=None,
                               "gseapy.gene_set.prerank.report.csv")
         if os.path.exists(report):
             df = pd.read_csv(report, index_col=0)
-            top = df[df['FDR q-val'] < 0.25].head(top_n)
+            fdr_vals = pd.to_numeric(df["FDR q-val"], errors="coerce")
+            top = df[fdr_vals < 0.25].head(top_n)
             if len(top) > 0:
                 print(f"\n  Top GSEA -- {lib}:")
                 for _, row in top.iterrows():
-                    direction = "^" if row['NES'] > 0 else "v"
+                    direction = "^" if float(row['NES']) > 0 else "v"
                     print(f"    {direction} {row['Term'][:60]} "
-                          f"(NES={row['NES']:+.2f}, FDR={row['FDR q-val']:.2e})")
+                          f"(NES={float(row['NES']):+.2f}, FDR={float(row['FDR q-val']):.2e})")
 
     # ORA
     for lib in ora_libraries:
@@ -355,10 +359,11 @@ def _print_top_enrichment(out_dir: str, gsea_libraries=None, ora_libraries=None,
             report = os.path.join(out_dir, "ora", f"ora_{lib_short}", prefix)
             if os.path.exists(report):
                 df = pd.read_csv(report, sep="\t")
-                top = df[df["Adjusted P-value"] < 0.05].head(top_n)
+                adjp_vals = pd.to_numeric(df["Adjusted P-value"], errors="coerce")
+                top = df[adjp_vals < 0.05].head(top_n)
                 if len(top) > 0:
                     print(f"\n  Top ORA -- {lib}:")
                     for _, row in top.iterrows():
                         print(f"    * {row['Term'][:60]} "
-                              f"(overlap={row['Overlap']}, adj.p={row['Adjusted P-value']:.2e})")
+                              f"(overlap={row['Overlap']}, adj.p={float(row['Adjusted P-value']):.2e})")
                 break

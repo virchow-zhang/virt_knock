@@ -7,27 +7,16 @@
 
 GPU-accelerated implementation of the **scTenifoldKnk** algorithm (Osorio et al., *Patterns*, 2022) for predicting gene function via single-cell gene regulatory network perturbation.
 
-> **0.6.2+audit.3**. Integer seeds now use R-compatible sampling and CP
-> initialization. Use `--rng-mode numpy` to reproduce the previous streams.
-> For strict numerical comparison add `--r-numerics` (Rscript, plus RSpectra for
-> manifold alignment). See [independent seed validation](SEEDS.md).
-
-> **Historical 0.6.2+audit.2**. See [20k V100 validation](V100.md) for the measured
-> FP64 memory footprint, real PBMC comparison against R, and limitations.
-> Large CUDA runs can use lossless CSR storage, a smaller cell Gram matrix
-> for direction scores, and a matrix-free directed eigensolver.
-
-> **Historical baseline 0.6.2+audit.1**. CP-ALS uses float64 on both devices.
-> Its dense tensor requires 8 × networks × genes² bytes before workspace.
-> Directed alignment uses a general dense eigensolver, which can involve CPU work.
-> Complex modes are projected to real parts as in R. Their phases and degenerate
-> eigenspaces may vary across solvers. Earlier benchmarks below predate this change.
-> See [audit notes](AUDIT.md) for measurements and limitations.
-
-> **v0.6.2 — device-tensor API**: the heat kernel, log-CPM statistics and hk-alignment distances can stay in float64 on the GPU (`heat_kernel(return_tensor=True)`, `hk_manifold_alignment(H=<tensor>, return_tensor=True)`), removing the last host round trip. Everything from 0.6.1 and 0.5 remains.
-> GPU acceleration for PC network construction, CP-ALS, manifold alignment, the heat kernel and the direction kernel. Scales to large scRNA-seq matrices on a single GPU (CPU fallback).
+> **v0.6.3 — R integer-seed parity, 20k-gene 16 GB V100 FP64 optimizations, and validation hardening**:
+> integer seeds now reproduce R's `MT19937` / `R_unif_index` / Inversion `rnorm` streams independently (`--rng-mode numpy` preserves legacy streams; `--r-numerics` optionally delegates final spectral solves to `Rscript`), 20,000-gene FP64 runs fit on a single 16 GB V100 via lossless CSR network packing, cell-side dual Gram direction evaluation, and matrix-free ARPACK directed alignment, and sparse prior-network filtering / GPU-CPU input validation / batch WT cache fingerprinting are hardened. See [SEEDS.md](SEEDS.md), [V100.md](V100.md), and [AUDIT.md](AUDIT.md).
 
 ---
+
+## What is new in 0.6.3 (R seed parity, 20k V100 capacity, and hardening)
+
+- **Independent R >= 3.6 integer-seed stream (`rng_mode="r"`, default)**: bootstrap cell sampling and CP-ALS normal factor initialization match R's default RNG streams without calling R; `--r-numerics` optionally runs the final spectral alignment in `Rscript` (`RSpectra` for manifold) when bit-close round-off comparison is required.
+- **20,000-gene FP64 capacity on a 16 GB V100**: lossless CSR network packing (`_pack_network`, including sparse prior-edge restoration), adaptive dense / CSR / streamed CP-ALS storage, cell-side dual Gram direction kernel (`_dual_direction`), and matrix-free ARPACK + CUDA `matvec` directed manifold alignment (`_partial_alignment`).
+- **Validation & batch-pipeline hardening**: unified GPU/CPU validation for `hk_manifold_alignment` and `knockout_direction(..., regress_lib_size=True)`, memory-lean CSR-compatible `tensor_decompose_mean`, sparse `PriorEdges` caching (eliminating repeated dense `G × G` prior allocations), full parameter/gene-set fingerprinting for `examples/batch_tf_knockout.py` WT caches, per-knockout embedding-scale manifold noise thresholds, and removal of import-time global `RuntimeWarning` suppression.
 
 ## What is new in 0.6.2 (device-tensor API)
 
@@ -84,15 +73,15 @@ GPU-accelerated implementation of the **scTenifoldKnk** algorithm (Osorio et al.
 
 ```
 Expression matrix          PC networks (bootstrap)        WT / KO comparison        Differential regulation        Enrichment
-(genes × cells)    ──►     (GPU randomized SVD)    ──►    manifold alignment   ──►  Box-Cox Z + chi-square   ──►  GSEA + ORA
+(genes × cells)    ──►     (GPU exact pcNet FP64)  ──►    manifold alignment   ──►  Box-Cox Z + chi-square   ──►  GSEA + ORA
         │                          │                       or heat kernel             + FDR + direction
         ▼                          ▼                              │
    QC + CPM                tensor decomposition                  ├──► direction kernel (knockoutDirection)
-                               (bootstrap mean)                   └──► transcriptome-wide: one kernel, all knockouts
+                                (CP-ALS FP64)                     └──► transcriptome-wide: one kernel, all knockouts
                                                                           └──► perturbation_map vs signature
 ```
 
-The algorithm builds multiple gene regulatory networks from bootstrapped cell subsets, averages them into a WT tensor, simulates a knockout by zeroing the target gene's outgoing edges, then measures the response of every gene — either by non-linear manifold alignment of the WT/KO networks or, in 2.0 style, from the heat kernel of the WT network.
+The algorithm builds multiple gene regulatory networks from bootstrapped cell subsets, denoises and averages them into a WT tensor via CP decomposition, simulates a knockout by zeroing the target gene's outgoing edges, then measures the response of every gene — either by non-linear manifold alignment of the WT/KO networks or, in 2.0 style, from the heat kernel of the WT network.
 
 ## Performance on a Tesla V100
 
@@ -142,13 +131,11 @@ python benchmark/bench_v100.py --device cuda \
 
 ## Installation
 
-Install this checkout from the directory containing `pyproject.toml`. An unpinned
-GitHub install currently resolves to the older master branch. The upstream
-`feat/sctenifoldknk-2.0` branch is the base for this local patch.
-
 ```bash
 python -m pip install .
-# Optional extras
+# Or directly from GitHub:
+# python -m pip install "git+https://github.com/virchow-zhang/virt_knock.git"
+# Optional extras (enrichment & plotting):
 python -m pip install ".[enrich,plot]"
 ```
 
@@ -416,6 +403,7 @@ In single-cell data, log1p(CPM) expression can still follow sequencing depth, wh
 | `--td-method` | `cp` | Tensor decomposition: `cp` (as scTenifoldKnk) or `mean` |
 | `--td-k` | `3` | CP rank |
 | `--td-max-iter` | `1000` | CP-ALS maximum iterations |
+| `--td-max-error` | `1e-5` | CP-ALS stopping tolerance |
 | `--td-n-decimal` | `3` | Decimals kept after CP reconstruction |
 | `--q` | `0.9` | Quantile threshold for edge pruning (R default; 0/1 disables) |
 | `--strict-lambda` | `0` | Direction pruning strength (0 = off) |
@@ -424,8 +412,11 @@ In single-cell data, log1p(CPM) expression can still follow sequencing depth, wh
 | `--rng-mode` | `r` | R-compatible integer seeds or legacy `numpy` |
 | `--r-numerics` | off | Use R spectral alignment for comparisons sensitive to round-off |
 | `--min-lib-size` | `1000` | Min library size per cell |
+| `--no-outlier-filter` | `false` | Do not remove library-size outlier cells (1.5 × IQR) |
 | `--max-mt-ratio` | `0.1` | Max mitochondrial read fraction per cell (negative disables) |
 | `--min-percent` | `0.05` | Min fraction of cells expressing a gene |
+| `--min-exp-avg` | `0.05` | Min mean expression per gene when `n_cells > 500` |
+| `--min-exp-sum` | `25` | Min total expression per gene when `n_cells <= 500` |
 | `--sep` | `tab` | Field separator in input file |
 
 ## Output Structure

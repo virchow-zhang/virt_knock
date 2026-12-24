@@ -11,12 +11,43 @@ prior has no effect when edge filtering is disabled (``q <= 0`` or ``q >= 1``).
 reproduces that behaviour exactly (verified against the R source).
 """
 
+from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
 import numpy as np
 import pandas as pd
 
-__all__ = ["build_prior_matrix", "apply_prior_filter", "read_prior_network"]
+__all__ = [
+    "PriorEdges",
+    "parse_prior_edges",
+    "restrict_prior_edges",
+    "apply_prior_edges",
+    "build_prior_matrix",
+    "apply_prior_filter",
+    "read_prior_network",
+]
+
+_HEADER_TOKENS = frozenset({
+    "",
+    "regulator",
+    "regulators",
+    "target",
+    "targets",
+    "tf",
+    "source",
+    "from",
+    "to",
+})
+
+
+@dataclass(frozen=True)
+class PriorEdges:
+    """Compact coordinate list of prior edge multiplicities."""
+
+    n_genes: int
+    rows: np.ndarray
+    cols: np.ndarray
+    counts: np.ndarray
 
 
 def _as_two_columns(prior_network: Any) -> pd.DataFrame:
@@ -45,6 +76,102 @@ def _as_two_columns(prior_network: Any) -> pd.DataFrame:
     return frame
 
 
+def parse_prior_edges(
+    prior_network: Any,
+    gene_names: Optional[Sequence],
+) -> PriorEdges:
+    """Parse ``prior_network`` once into sparse ``(row, col, count)`` arrays."""
+    if isinstance(prior_network, PriorEdges):
+        if gene_names is not None and prior_network.n_genes != len(gene_names):
+            raise ValueError(
+                f"Cached PriorEdges has {prior_network.n_genes} genes, "
+                f"expected {len(gene_names)}"
+            )
+        return prior_network
+    if gene_names is None:
+        raise ValueError("gene names are required when a prior network is supplied")
+
+    frame = _as_two_columns(prior_network)
+    names = [str(g) for g in gene_names]
+    position = {gene: index for index, gene in enumerate(names)}
+    n_genes = len(names)
+
+    tallies: dict[tuple[int, int], float] = {}
+    for regulator, target in zip(frame.iloc[:, 0], frame.iloc[:, 1]):
+        if pd.isna(regulator) or pd.isna(target):
+            continue
+        r_idx = position.get(str(regulator))
+        if r_idx is None:
+            continue
+        t_idx = position.get(str(target))
+        if t_idx is None:
+            continue
+        key = (r_idx, t_idx)
+        tallies[key] = tallies.get(key, 0.0) + 1.0
+
+    if not tallies:
+        empty_i = np.empty(0, dtype=np.int64)
+        return PriorEdges(n_genes, empty_i, empty_i, np.empty(0, dtype=np.float64))
+
+    rows = np.fromiter((k[0] for k in tallies), dtype=np.int64, count=len(tallies))
+    cols = np.fromiter((k[1] for k in tallies), dtype=np.int64, count=len(tallies))
+    counts = np.fromiter(tallies.values(), dtype=np.float64, count=len(tallies))
+    return PriorEdges(n_genes, rows, cols, counts)
+
+
+def restrict_prior_edges(edges: PriorEdges, used: np.ndarray) -> PriorEdges:
+    """Restrict ``edges`` to the non-constant gene mask ``used``."""
+    used = np.asarray(used, dtype=bool)
+    if used.ndim != 1 or used.size != edges.n_genes:
+        raise ValueError("'used' mask does not match prior network gene count")
+    keep_idx = np.flatnonzero(used)
+    n_used = int(keep_idx.size)
+    if edges.rows.size == 0 or n_used == edges.n_genes:
+        return PriorEdges(n_used, edges.rows, edges.cols, edges.counts)
+    remap = np.full(edges.n_genes, -1, dtype=np.int64)
+    remap[keep_idx] = np.arange(n_used, dtype=np.int64)
+    new_rows = remap[edges.rows]
+    new_cols = remap[edges.cols]
+    valid = (new_rows >= 0) & (new_cols >= 0)
+    return PriorEdges(
+        n_used,
+        new_rows[valid],
+        new_cols[valid],
+        edges.counts[valid],
+    )
+
+
+def apply_prior_edges(
+    network: np.ndarray,
+    q: float,
+    prior_edges: Optional[PriorEdges],
+) -> np.ndarray:
+    """Apply the ``q`` filter while preserving sparse ``prior_edges`` weights."""
+    network = np.asarray(network, dtype=np.float64)
+    if not (0.0 < float(q) < 1.0):
+        return network
+    saved_rows = saved_cols = saved_weights = None
+    if prior_edges is not None:
+        if (prior_edges.n_genes, prior_edges.n_genes) != network.shape:
+            raise ValueError(
+                f"prior_edges dimension ({prior_edges.n_genes}) does not match "
+                f"network shape {network.shape}"
+            )
+        if prior_edges.rows.size > 0:
+            weights = prior_edges.counts * network[prior_edges.rows, prior_edges.cols]
+            nz = weights != 0.0
+            if np.any(nz):
+                saved_rows = prior_edges.rows[nz]
+                saved_cols = prior_edges.cols[nz]
+                saved_weights = weights[nz]
+    abs_network = np.abs(network)
+    threshold = np.nanquantile(abs_network, float(q))
+    network[abs_network < threshold] = 0.0
+    if saved_weights is not None:
+        network[saved_rows, saved_cols] = saved_weights
+    return network
+
+
 def build_prior_matrix(
     prior_network: Any,
     gene_names: Sequence,
@@ -54,7 +181,7 @@ def build_prior_matrix(
 
     Parameters
     ----------
-    prior_network : DataFrame, dict or array-like
+    prior_network : DataFrame, dict, PriorEdges or array-like
         Two columns: regulators and targets.  Header names are ignored; the
         first column is the regulator and the second the target.
     gene_names : sequence
@@ -69,21 +196,12 @@ def build_prior_matrix(
         ``(n_genes, n_genes)`` float64 matrix with the number of times each
         prior edge occurs.  Edges with unknown gene names are ignored, as in R.
     """
-    frame = _as_two_columns(prior_network)
-    names = [str(g) for g in gene_names]
-    position = {gene: index for index, gene in enumerate(names)}
-    n_genes = len(names)
-    counts = np.zeros((n_genes, n_genes), dtype=np.float64)
-    regulators = frame.iloc[:, 0]
-    targets = frame.iloc[:, 1]
-    for regulator, target in zip(regulators, targets):
-        r, t = str(regulator), str(target)
-        if r in position and t in position:
-            counts[position[r], position[t]] += 1.0
+    edges = parse_prior_edges(prior_network, gene_names)
     if used is not None:
-        used = np.asarray(used, dtype=bool)
-        index = np.flatnonzero(used)
-        counts = counts[np.ix_(index, index)]
+        edges = restrict_prior_edges(edges, used)
+    counts = np.zeros((edges.n_genes, edges.n_genes), dtype=np.float64)
+    if edges.rows.size > 0:
+        counts[edges.rows, edges.cols] = edges.counts
     return counts
 
 
@@ -99,6 +217,8 @@ def apply_prior_filter(
     for ``0 < q < 1``; with ``q`` outside that range the network is returned
     unchanged (the prior has no effect, as in R).
     """
+    if isinstance(prior_counts, PriorEdges):
+        return apply_prior_edges(network, q, prior_counts)
     network = np.asarray(network, dtype=np.float64)
     if not (0.0 < float(q) < 1.0):
         return network
@@ -125,15 +245,20 @@ def read_prior_network(path: str, sep: str = ",") -> pd.DataFrame:
 
     Returns a DataFrame with columns ``regulators`` and ``targets``.
     """
-    first = pd.read_csv(path, sep=sep, header=None, nrows=2)
-    if first.shape[1] < 2:
+    try:
+        first = pd.read_csv(path, sep=sep, header=None, nrows=2)
+    except pd.errors.EmptyDataError as exc:
+        raise ValueError("prior-network file is empty") from exc
+    if first.empty or first.shape[1] < 2:
         raise ValueError(
             "prior-network file must have two columns: regulators, targets"
         )
-    first_row = [str(v).strip().lower() for v in first.iloc[0, :2]]
-    has_header = any(
-        "regulator" in value or "target" in value or value == ""
-        for value in first_row
+    first_row = [
+        "" if pd.isna(v) else str(v).strip().lower()
+        for v in first.iloc[0, :2]
+    ]
+    has_header = all(v in _HEADER_TOKENS for v in first_row) or any(
+        v in {"regulator", "regulators", "target", "targets"} for v in first_row
     )
     frame = pd.read_csv(path, sep=sep, header=0 if has_header else None,
                         usecols=[0, 1])

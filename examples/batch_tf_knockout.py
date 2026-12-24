@@ -33,10 +33,14 @@ Examples:
 
 import argparse
 import gc
+import hashlib
+import json
 import os
+import re
 import sys
 import time
 import traceback
+import warnings
 from datetime import datetime
 
 import numpy as np
@@ -58,6 +62,44 @@ from virt_knock import (  # noqa: E402
     tensor_decompose_cp,
     tensor_decompose_mean,
 )
+from virt_knock._device import DEVICE  # noqa: E402
+
+
+def _safe_token(text: str) -> str:
+    cleaned = re.sub(r'[\\/:\x00]+', '_', str(text).strip())
+    return cleaned.strip(" .") or "gene"
+
+
+def _wt_cache_fingerprint(qc_data: pd.DataFrame, args, prior_network=None) -> str:
+    """Deterministic fingerprint of every input/parameter that determines the WT network."""
+    prior_edges = []
+    if prior_network is not None:
+        prior_edges = [
+            (str(r), str(t))
+            for r, t in zip(prior_network.iloc[:, 0], prior_network.iloc[:, 1])
+        ]
+    payload = {
+        "matrix_abspath": os.path.abspath(args.matrix),
+        "genes": [str(g) for g in qc_data.index],
+        "cells": [str(c) for c in qc_data.columns],
+        "cpm": bool(args.cpm),
+        "pc_method": args.pc_method,
+        "td_method": args.td_method,
+        "td_k": int(args.td_k),
+        "td_max_iter": int(args.td_max_iter),
+        "n_nets": int(args.n_nets),
+        "n_samp_cells": args.n_samp_cells,
+        "n_comp": int(args.n_comp),
+        "q_thresh": float(args.q_thresh),
+        "strict_lambda": float(args.strict_lambda),
+        "seed": int(args.seed),
+        "rng_mode": args.rng_mode,
+        "prior_edges": prior_edges,
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    return digest[:12]
 
 
 def parse_args():
@@ -101,6 +143,8 @@ def parse_args():
                    help="Direction-kernel diffusion time (default: 5)")
     p.add_argument("--regress-lib-size", action="store_true",
                    help="Regress log library size out before the direction kernel")
+    p.add_argument("--empirical-null", action="store_true",
+                   help="Use the locfdr empirical null for differential regulation p-values")
     p.add_argument("--no-cpm", dest="cpm", action="store_false", default=True,
                    help="Skip CPM normalization (input already normalized)")
     p.add_argument("-n", "--n-nets", type=int, default=10,
@@ -111,6 +155,8 @@ def parse_args():
                    help="PC components per gene regression (default: 3)")
     p.add_argument("--q-thresh", type=float, default=0.9,
                    help="Quantile threshold for edge pruning (default: 0.9)")
+    p.add_argument("--strict-lambda", type=float, default=0.0,
+                   help="Direction pruning strength (default: 0)")
     p.add_argument("--pc-method", choices=["exact", "randomized"],
                    default="exact",
                    help="PC network solver: exact scTenifoldNet pcNet "
@@ -166,21 +212,30 @@ def discover_tfs_from_enrichr(library_names, qc_genes):
         except Exception as exc:
             print(f"    {lib_name} download failed: {exc}")
 
-    qc_upper = {g.upper(): g for g in qc_genes}
+    qc_upper = {str(g).upper(): g for g in qc_genes}
     return sorted(qc_upper[tf] for tf in sorted(tf_set) if tf in qc_upper)
 
 
 def load_tfs_from_file(tf_path, qc_genes):
     with open(tf_path) as handle:
         all_tfs = sorted({line.strip() for line in handle if line.strip()})
-    qc_lower = {g.lower(): g for g in qc_genes}
+    qc_lower = {str(g).lower(): g for g in qc_genes}
     return [qc_lower[tf.lower()] for tf in all_tfs if tf.lower() in qc_lower]
 
 
 def build_wt_network(counts, args, prior_network=None):
     """Build the WT network: PC networks -> CP/mean -> direction -> transpose."""
+    import torch
+
     print(f"\n[4] Building {args.n_nets} PC networks ({args.pc_method}) ...")
     t0 = time.perf_counter()
+    packed = (
+        DEVICE.type == "cuda"
+        and args.td_method == "cp"
+        and args.pc_method == "exact"
+        and counts.shape[0] >= 8192
+        and args.q_thresh >= 0.8
+    )
     networks = build_pc_networks(
         counts,
         n_nets=args.n_nets,
@@ -190,12 +245,15 @@ def build_wt_network(counts, args, prior_network=None):
         random_state=args.seed, rng_mode=args.rng_mode,
         method=args.pc_method,
         prior_network=prior_network,
+        _packed=packed,
     )
     print(f"    Built {len(networks)} networks in {time.perf_counter()-t0:.1f}s")
 
     print(f"\n[5] Building WT tensor ({args.td_method}) ...")
     t0 = time.perf_counter()
     if args.td_method == "cp":
+        if packed and torch.cuda.is_available():
+            torch.cuda.empty_cache()
         wt = tensor_decompose_cp(
             networks,
             gene_names=counts.index.to_numpy(),
@@ -207,11 +265,10 @@ def build_wt_network(counts, args, prior_network=None):
         wt = tensor_decompose_mean(networks, counts.index.to_numpy())
     del networks
     gc.collect()
-    import torch
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    wt_arr = strict_direction(wt.values, 0.0).T.copy()
+    wt_arr = strict_direction(wt.values, args.strict_lambda).T.copy()
     np.fill_diagonal(wt_arr, 0)
     wt = pd.DataFrame(wt_arr, index=wt.index, columns=wt.columns)
     print(f"    WT network: {wt.shape}, non-zero edges: {(wt.values != 0).sum():,}")
@@ -255,6 +312,8 @@ def main():
     if args.transpose == "always" or (
             args.transpose == "auto" and data.shape[1] > data.shape[0]):
         data = data.T
+    if data.index.has_duplicates:
+        raise ValueError("Input expression matrix contains duplicate gene names")
     print(f"    Loaded: {data.shape[0]:,} genes x {data.shape[1]:,} cells")
 
     # ── 2. QC + CPM ──────────────────────────────────────────────────────
@@ -270,6 +329,9 @@ def main():
     qc_data = run_qc(data, **qc_kws)
     print(f"    QC result: {qc_data.shape[0]:,} genes x {qc_data.shape[1]:,} cells")
     del data
+    if qc_data.shape[1] == 0 or qc_data.shape[0] <= args.n_comp:
+        print("ERROR: Insufficient cells or genes remained after QC. Exiting.")
+        sys.exit(1)
 
     qc_matrix_path = os.path.join(args.output, "qc_expression_matrix.csv.gz")
     qc_data.to_csv(qc_matrix_path, compression="gzip")
@@ -289,38 +351,51 @@ def main():
         qc_tfs = discover_tfs_from_enrichr(args.tf_source, qc_data.index)
     print(f"    TFs passing QC in matrix: {len(qc_tfs)}")
     with open(os.path.join(args.output, "qc_tf_list.txt"), "w") as handle:
-        handle.write("\n".join(qc_tfs) + "\n")
+        handle.write("\n".join(str(tf) for tf in qc_tfs) + "\n")
     if not qc_tfs:
         print("ERROR: No TFs passed QC. Exiting.")
         sys.exit(1)
 
     # ── 4/5. Build or load the WT network ────────────────────────────────
-    # The cache key includes the network/tensor settings so that a cache built
-    # with different options is never silently reused.
+    # The cache key hashes every input/parameter that affects WT construction
+    # (post-QC gene/cell set, CPM, PC/CP parameters, q, strict_lambda, seed,
+    # rng_mode, and prior edges) so stale caches are never reused silently.
+    cfg_hash = _wt_cache_fingerprint(qc_data, args, prior_network=prior_network)
     wt_name = (f"WT_tensor_{args.pc_method}_{args.td_method}"
-               f"_k{args.td_k}.csv.gz")
+               f"_k{args.td_k}_{cfg_hash}.csv.gz")
     wt_path = os.path.join(args.output, wt_name)
+    wt = None
     if os.path.exists(wt_path) and not args.force_wt:
-        print(f"\n[4/5] WT network already cached, loading ...")
-        wt = pd.read_csv(wt_path, index_col=0)
-        wt.index = wt.index.astype(str)
-        wt.columns = wt.columns.astype(str)
-        print(f"    Loaded WT network: {wt.shape}")
-    else:
+        print(f"\n[4/5] WT network already cached ({wt_name}), loading ...")
+        cached = pd.read_csv(wt_path, index_col=0)
+        expected_genes = [str(g) for g in qc_data.index]
+        cached.index = cached.index.astype(str)
+        cached.columns = cached.columns.astype(str)
+        if list(cached.index) == expected_genes and list(cached.columns) == expected_genes:
+            cached.index = qc_data.index
+            cached.columns = qc_data.index
+            wt = cached
+            print(f"    Loaded WT network: {wt.shape}")
+        else:
+            print("    Cached WT gene labels do not match post-QC matrix; rebuilding ...")
+    if wt is None:
         wt = build_wt_network(counts, args, prior_network=prior_network)
         wt.to_csv(wt_path, compression="gzip")
         print(f"    Saved: {wt_path}")
 
     # ── 5. Perturb the pending TFs ───────────────────────────────────────
-    done = set()
-    if not args.no_resume:
-        for entry in os.listdir(args.output):
-            reg_path = os.path.join(args.output, entry,
-                                    f"knockout_{entry}_d_regulation.csv")
-            if os.path.isdir(os.path.join(args.output, entry)) and os.path.exists(reg_path):
-                done.add(entry)
-    pending = [tf for tf in qc_tfs if tf not in done]
-    print(f"\n    Already done: {len(done)}  |  Pending: {len(pending)}")
+    pending = []
+    done_count = 0
+    for tf in qc_tfs:
+        tf_token = _safe_token(tf)
+        reg_path = os.path.join(
+            args.output, tf_token, f"knockout_{tf_token}_d_regulation.csv"
+        )
+        if not args.no_resume and os.path.exists(reg_path):
+            done_count += 1
+        else:
+            pending.append(tf)
+    print(f"\n    Already done: {done_count}  |  Pending: {len(pending)}")
     if not pending:
         print("Nothing to do.")
         return
@@ -336,10 +411,12 @@ def main():
         direction=args.direction,
         direction_t=args.direction_t,
         regress_lib_size=args.regress_lib_size,
+        empirical_null=args.empirical_null,
         cpm=args.cpm,
         pc_method=args.pc_method,
         td_method=args.td_method,
         td_k=args.td_k,
+        strict_lambda=args.strict_lambda,
         prior_network=prior_network,
         check_mem=args.check_mem,
         ma_dim=args.ma_dim,
@@ -359,6 +436,8 @@ def main():
 
     direction_scores = (tw.metadata.get("direction_scores")
                         if isinstance(tw.metadata, dict) else None)
+    noise_levels = (tw.metadata.get("noise_levels")
+                    if isinstance(tw.metadata, dict) else None)
 
     # ── 6. Differential regulation + enrichment per TF ───────────────────
     results_summary = {}
@@ -367,16 +446,27 @@ def main():
     t_start = time.perf_counter()
 
     for i, tf in enumerate(pending):
-        tf_dir = os.path.join(args.output, tf)
+        tf_token = _safe_token(tf)
+        tf_dir = os.path.join(args.output, tf_token)
         print(f"\n{'=' * 70}")
         print(f"  [{i+1}/{len(pending)}] KO: {tf}")
         print(f"{'=' * 70}")
         try:
             t0 = time.perf_counter()
+            if (wt.loc[tf].to_numpy() != 0).sum() == 0:
+                warnings.warn(
+                    f"{tf} has no outgoing edges in the WT network; the knockout "
+                    "does not change the network and differential regulation "
+                    "results reflect only numerical noise.",
+                    UserWarning,
+                )
             distances = tw.distances.loc[tf]
-            noise_level = float(
-                np.sqrt(np.finfo(float).eps) * np.max(np.abs(distances.to_numpy()))
-            )
+            if noise_levels is not None and tf in noise_levels.index:
+                noise_level = float(noise_levels.loc[tf])
+            else:
+                noise_level = float(
+                    np.sqrt(np.finfo(float).eps) * np.max(np.abs(distances.to_numpy()))
+                )
             score = (direction_scores.loc[tf]
                      if direction_scores is not None else None)
             d_reg = differential_regulation_from_distances(
@@ -384,16 +474,17 @@ def main():
                 gene_names=list(distances.index),
                 ko_genes=[tf],
                 noise_level=noise_level,
+                empirical_null=args.empirical_null,
                 direction=score,
             )
             print(f"    [DR] {time.perf_counter()-t0:.1f}s")
 
             os.makedirs(tf_dir, exist_ok=True)
-            reg_path = os.path.join(tf_dir, f"knockout_{tf}_d_regulation.csv")
+            reg_path = os.path.join(tf_dir, f"knockout_{tf_token}_d_regulation.csv")
             d_reg.to_csv(reg_path, index=False)
 
             n_sig = int((d_reg["adjusted_p-value"] < 0.05).sum())
-            results_summary[tf] = {"n_sig": n_sig, "n_total": len(d_reg)}
+            results_summary[str(tf)] = {"n_sig": n_sig, "n_total": len(d_reg)}
             log_lines.append(
                 f"{tf}\t{n_sig}\t{len(d_reg)}\t{d_reg.iloc[0]['Gene']}\t"
                 f"{d_reg.iloc[0]['p-value']:.2e}\t"

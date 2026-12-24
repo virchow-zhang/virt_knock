@@ -7,6 +7,7 @@ Example:
 
 import argparse
 import os
+import re
 import sys
 import time
 
@@ -17,6 +18,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 from virt_knock import scTenifoldKnkCUDA
+
+
+def _safe_token(text: str) -> str:
+    cleaned = re.sub(r'[\\/:\x00]+', '_', str(text).strip())
+    return cleaned.strip(" .") or "gene"
 
 
 def parse_args():
@@ -35,18 +41,20 @@ def parse_args():
     p.add_argument("-c", "--n-cells", type=int, default=None,
                    help="Cells per subsample (default: all cells)")
     p.add_argument("--n-comp", type=int, default=3)
-    p.add_argument("--q", type=float, default=0.95,
-                   help="Edge pruning quantile (default: 0.95)")
+    p.add_argument("--q", type=float, default=0.9,
+                   help="Edge pruning quantile (default: 0.9)")
     p.add_argument("--ma-dim", type=int, default=2)
     p.add_argument("--min-lib-size", type=float, default=1000)
     p.add_argument("--min-percent", type=float, default=0.05)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--sep", default=None,
+                   help="Field separator (default: tab for .tsv/.txt, comma otherwise)")
     return p.parse_args()
 
 
 def main():
     args = parse_args()
-    ko_genes = [g.strip() for g in args.genes.split(",")]
+    ko_genes = [g.strip() for g in args.genes.split(",") if g.strip()]
 
     print("=" * 60)
     print("  scTenifoldKnk — CUDA Virtual Gene Knockout")
@@ -56,7 +64,14 @@ def main():
     print(f"  Output:  {args.output}")
     print("=" * 60)
 
-    data = pd.read_csv(args.matrix, index_col=0)
+    sep = args.sep
+    if sep is None:
+        lower = args.matrix.lower()
+        is_tsv = lower.endswith((".tsv", ".txt", ".tsv.gz", ".txt.gz"))
+        sep = "\t" if is_tsv else ","
+    elif sep.lower() in ("tab", "\\t", "\t"):
+        sep = "\t"
+    data = pd.read_csv(args.matrix, sep=sep, index_col=0)
     print(f"\n[1] Loaded: {data.shape[0]} genes x {data.shape[1]} cells")
 
     # Resolve KO genes (case-insensitive)
@@ -65,7 +80,7 @@ def main():
         if g in data.index:
             resolved.append(g)
         else:
-            matches = [x for x in data.index if x.upper() == g.upper()]
+            matches = [x for x in data.index if str(x).upper() == str(g).upper()]
             if matches:
                 print(f"  '{g}' → '{matches[0]}'")
                 resolved.append(matches[0])
@@ -97,9 +112,9 @@ def main():
     elapsed = time.perf_counter() - t0
 
     os.makedirs(args.output, exist_ok=True)
-    gene_tag = "_".join(resolved[:3])
+    gene_tag = "_".join(_safe_token(g) for g in resolved[:3])
     reg_path = os.path.join(args.output, f"knockout_{gene_tag}_d_regulation.csv")
-    result.to_csv(reg_path)
+    result.to_csv(reg_path, index=False)
     sc.wt_tensor.to_csv(os.path.join(args.output, f"knockout_{gene_tag}_WT_tensor.csv"))
 
     print(f"\n  Results saved to: {reg_path}")

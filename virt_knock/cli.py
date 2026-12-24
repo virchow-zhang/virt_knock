@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -9,6 +10,12 @@ from datetime import datetime
 import pandas as pd
 
 from .core import scTenifoldKnkCUDA
+
+
+def _safe_token(text: str) -> str:
+    """Sanitize a gene label for safe use inside a single filename/directory component."""
+    cleaned = re.sub(r'[\\/:\x00]+', '_', str(text).strip())
+    return cleaned.strip(" .") or "gene"
 
 
 def _resolve_genes(requested, index):
@@ -140,6 +147,8 @@ Examples:
                         help="CP rank (default: 3)")
     parser.add_argument("--td-max-iter", type=int, default=1000,
                         help="CP-ALS maximum iterations (default: 1000)")
+    parser.add_argument("--td-max-error", type=float, default=1e-5,
+                        help="CP-ALS stopping tolerance (default: 1e-5)")
     parser.add_argument("--td-n-decimal", type=int, default=3,
                         help="Decimals kept after CP reconstruction (default: 3)")
     parser.add_argument("--q", type=float, default=0.9,
@@ -156,11 +165,18 @@ Examples:
                         help="Random seed (default: 42)")
     parser.add_argument("--min-lib-size", type=float, default=1000,
                         help="Min library size per cell (default: 1000)")
+    parser.add_argument("--no-outlier-filter", dest="remove_outlier_cells",
+                        action="store_false", default=True,
+                        help="Do not remove library-size outlier cells (1.5 x IQR)")
     parser.add_argument("--max-mt-ratio", type=float, default=0.1,
                         help="Max mitochondrial read fraction per cell "
                              "(default: 0.1; -1 disables)")
     parser.add_argument("--min-percent", type=float, default=0.05,
                         help="Min fraction of cells expressing a gene (default: 0.05)")
+    parser.add_argument("--min-exp-avg", type=float, default=0.05,
+                        help="Min mean expression per gene when n_cells > 500 (default: 0.05)")
+    parser.add_argument("--min-exp-sum", type=float, default=25.0,
+                        help="Min total expression per gene when n_cells <= 500 (default: 25)")
     parser.add_argument("--sep", default="\t",
                         help="Field separator in the input file (default: tab)")
 
@@ -190,7 +206,7 @@ Examples:
     if args.transcriptome_wide:
         tag = "transcriptome_wide" + ("_subset" if requested else "")
     else:
-        tag = "_".join(args.genes.split(",")[:3])
+        tag = "_".join(_safe_token(g) for g in requested[:3])
     if not args.no_timestamp:
         args.output = os.path.join(args.output, f"{tag}_n{n_nets}_{ts}")
 
@@ -284,6 +300,7 @@ Examples:
         td_method=args.td_method,
         td_k=args.td_k,
         td_max_iter=args.td_max_iter,
+        td_max_error=args.td_max_error,
         td_n_decimal=args.td_n_decimal,
         prior_network=prior_network,
         check_mem=args.check_mem,
@@ -291,12 +308,12 @@ Examples:
         random_state=args.seed, rng_mode=args.rng_mode, r_numerics=args.r_numerics,
         qc_kws={
             "min_lib_size": args.min_lib_size,
-            "remove_outlier_cells": True,
+            "remove_outlier_cells": args.remove_outlier_cells,
             "max_mt_ratio": (None if args.max_mt_ratio < 0
                              else args.max_mt_ratio),
             "min_percent": args.min_percent,
-            "min_exp_avg": 0.05,
-            "min_exp_sum": 25,
+            "min_exp_avg": args.min_exp_avg,
+            "min_exp_sum": args.min_exp_sum,
         },
     )
 
@@ -322,16 +339,16 @@ Examples:
                 genes=resolved or None, plot=True, save_path=sig_path,
             )
             table_path = os.path.join(args.output, "perturbation_map.csv")
-            table.to_csv(table_path)
+            table.to_csv(table_path, index=False)
             print(f"\n  Top knockouts reproducing the signature:")
             print(table.head(10).to_string(index=False))
             print(f"\n  Perturbation map saved to: {sig_path}")
             print(f"  Ranking saved to: {table_path}")
     else:
         result = sc.run()
-        gene_tag = "_".join(resolved[:3])
+        gene_tag = "_".join(_safe_token(g) for g in resolved[:3])
         reg_path = os.path.join(args.output, f"knockout_{gene_tag}_d_regulation.csv")
-        result.to_csv(reg_path)
+        result.to_csv(reg_path, index=False)
         print(f"\n  Results saved to: {reg_path}")
 
         print(f"\n{'=' * 62}")

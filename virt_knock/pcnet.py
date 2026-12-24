@@ -43,7 +43,12 @@ try:  # torch is a hard dependency of virt_knock; the fallback keeps this
 except Exception:  # pragma: no cover - defensive
     torch = None
 
-from .prior import apply_prior_filter, build_prior_matrix
+from .prior import (
+    PriorEdges,
+    apply_prior_edges,
+    parse_prior_edges,
+    restrict_prior_edges,
+)
 
 __all__ = ["pc_network_exact"]
 
@@ -467,11 +472,12 @@ def _bracketed_order_stats(flat, lower, upper):
                 break
             idx = torch.arange(524288, device=flat.device) * n // 524288
             sample = torch.sort(flat.index_select(0, idx)).values
-        center = lower * (sample.numel() - 1) // (n - 1)
-        left = sample[max(0, center - 1536)]
-        right = sample[min(sample.numel() - 1, center + 1536)]
-        below = int((flat < left).sum(dtype=torch.int32))
-        through = int((flat <= right).sum(dtype=torch.int32))
+        center = lower * (sample.numel() - 1) // max(1, n - 1)
+        left = flat.min() if center - 1536 <= 0 else sample[center - 1536]
+        right = (flat.max() if center + 1536 >= sample.numel() - 1
+                 else sample[center + 1536])
+        below = int((flat < left).sum(dtype=torch.int64))
+        through = int((flat <= right).sum(dtype=torch.int64))
         if below <= lower and upper < through:
             if bool(left == right):
                 return left, right
@@ -519,15 +525,22 @@ def _pack_network(network, used):
 
 def _pc_network_exact_torch(x, gene_names, n_comp, q, scale_scores, symmetric,
                             prior_network, used, device, packed=False):
-    """Exact pcNet on the GPU (torch float64); returns a numpy network."""
+    """Exact pcNet on the GPU (torch float64); returns a numpy or CSR network."""
     genes, cells = x.shape
     device = torch.device(device)
     xt = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float64)).to(device)
 
     first = xt[:, :1]
     non_constant = (xt != first).any(dim=1)
+    n_used = int(non_constant.sum().item())
+    if n_comp >= n_used:
+        raise ValueError(
+            "n_comp must be < number of non-constant genes "
+            f"({n_used}). Got: {n_comp}"
+        )
+    if used is None:
+        used = non_constant.detach().cpu().numpy()
     xu = xt[non_constant]
-    n_used = int(xu.shape[0])
     mu = xu.mean(dim=1, keepdim=True)
     sd = torch.sqrt(((xu - mu) ** 2).sum(dim=1, keepdim=True)
                     / max(1, cells - 1))
@@ -556,15 +569,29 @@ def _pc_network_exact_torch(x, gene_names, n_comp, q, scale_scores, symmetric,
         if torch.isfinite(max_abs) and float(max_abs) > 0:
             network.div_(max_abs)
 
-    prior_counts = None
+    prior_edges = None
     if prior_network is not None:
-        prior_counts = build_prior_matrix(prior_network, gene_names, used=used)
+        full_edges = parse_prior_edges(prior_network, gene_names)
+        prior_edges = restrict_prior_edges(full_edges, used)
 
-    if prior_counts is None and 0.0 < q < 1.0:
+    if 0.0 < q < 1.0:
+        saved_pr = saved_pc = saved_pw = None
+        if prior_edges is not None and prior_edges.rows.size > 0:
+            pr = torch.as_tensor(prior_edges.rows, dtype=torch.long, device=device)
+            pc = torch.as_tensor(prior_edges.cols, dtype=torch.long, device=device)
+            pm = torch.as_tensor(prior_edges.counts, dtype=torch.float64, device=device)
+            pw = network[pr, pc] * pm
+            nz = pw != 0.0
+            if bool(nz.any()):
+                saved_pr, saved_pc, saved_pw = pr[nz], pc[nz], pw[nz]
+            del pr, pc, pm, pw, nz
         try:
             threshold = _torch_quantile_linear(network.abs(), float(q))
             for block in network.split(2048):
                 block.masked_fill_(block.abs() < threshold, 0.0)
+            if saved_pw is not None:
+                network[saved_pr, saved_pc] = saved_pw
+                del saved_pr, saved_pc, saved_pw
             if packed and network.numel() < 2**31:
                 return _pack_network(network, used)
             network_np = network.detach().cpu().numpy()
@@ -573,10 +600,15 @@ def _pc_network_exact_torch(x, gene_names, n_comp, q, scale_scores, symmetric,
             network_np = network.detach().cpu().numpy()
             abs_network = np.abs(network_np)
             network_np[abs_network < np.nanquantile(abs_network, q)] = 0.0
+            if saved_pw is not None:
+                network_np[
+                    saved_pr.detach().cpu().numpy(),
+                    saved_pc.detach().cpu().numpy(),
+                ] = saved_pw.detach().cpu().numpy()
     else:
+        if packed and network.numel() < 2**31:
+            return _pack_network(network, used)
         network_np = network.detach().cpu().numpy()
-        if prior_counts is not None:
-            network_np = apply_prior_filter(network_np, q, prior_counts)
 
     if n_used < genes:
         full = np.zeros((genes, genes), dtype=np.float64)
@@ -628,7 +660,7 @@ def pc_network_exact(
     device : str or torch.device, optional
         Device for the Gram eigendecomposition.  ``None`` uses the module
         default (CUDA when available, otherwise CPU).
-    prior_network : DataFrame, dict or array-like, optional
+    prior_network : DataFrame, dict, PriorEdges or array-like, optional
         Prior gene regulatory network: two columns (regulators, targets).
         Edges listed here keep their regression weight when the quantile filter
         would remove them; an edge listed several times is weighted by its
@@ -675,6 +707,33 @@ def pc_network_exact(
     if n_cells < 1:
         raise ValueError(f"data must have at least one cell/column. Got shape {x.shape}.")
 
+    prior_edges = None
+    if prior_network is not None:
+        if _names is None and not isinstance(prior_network, PriorEdges):
+            raise ValueError(
+                "gene names are required when a prior network is supplied"
+            )
+        prior_edges = parse_prior_edges(prior_network, _names)
+
+    # CUDA path: standardization, secular solve, coefficient product, sparse
+    # prior restoration and quantile filter all run in float64 on the device;
+    # fall back to NumPy only on CUDA runtime failure.
+    if torch is not None and torch.cuda.is_available():
+        dev = DEVICE if device is None else torch.device(device)
+        if dev.type == "cuda":
+            names = (list(_names) if _names is not None
+                     else [str(i) for i in range(n_genes)])
+            try:
+                return _pc_network_exact_torch(
+                    x, names, n_comp, q, scale_scores, symmetric,
+                    prior_edges, None, dev, _packed,
+                )
+            except (RuntimeError, NotImplementedError) as exc:
+                warnings.warn(
+                    f"pcNet GPU path failed ({exc}); falling back to NumPy.",
+                    UserWarning,
+                )
+
     # Constant genes (e.g. all zeros) are set aside; everything up to the final
     # step works on the remaining genes only.
     x_std, used = _standardize(x)
@@ -685,31 +744,9 @@ def pc_network_exact(
             f"({n_used}). Got: {n_comp}"
         )
 
-    prior_counts = None
-    if prior_network is not None:
-        if _names is None:
-            raise ValueError(
-                "gene names are required when a prior network is supplied"
-            )
-        prior_counts = build_prior_matrix(prior_network, list(_names), used=used)
-
-    # CUDA path: the secular solve, coefficient product and quantile filter all
-    # run in float64 on the device; fall back to NumPy on any failure.
-    if torch is not None and torch.cuda.is_available():
-        dev = DEVICE if device is None else torch.device(device)
-        if dev.type == "cuda":
-            names = (list(_names) if _names is not None
-                     else [str(i) for i in range(n_genes)])
-            try:
-                return _pc_network_exact_torch(
-                    x, names, n_comp, q, scale_scores, symmetric,
-                    prior_network, used, dev, _packed,
-                )
-            except (RuntimeError, NotImplementedError) as exc:
-                warnings.warn(
-                    f"pcNet GPU path failed ({exc}); falling back to NumPy.",
-                    UserWarning,
-                )
+    restricted_prior = (
+        restrict_prior_edges(prior_edges, used) if prior_edges is not None else None
+    )
 
     basis_z, basis_d = _eigen_basis(x_std, device=device)
     weights = _secular_weights(basis_z, basis_d, n_comp)
@@ -727,7 +764,7 @@ def pc_network_exact(
         if np.isfinite(max_abs_value) and max_abs_value > 0:
             network = network / max_abs_value
 
-    network = apply_prior_filter(network, q, prior_counts)
+    network = apply_prior_edges(network, q, restricted_prior)
 
     # Re-expand the network of the non-constant genes to all input genes.
     if n_used < n_genes:

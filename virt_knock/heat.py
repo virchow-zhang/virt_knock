@@ -28,6 +28,7 @@ the same ``numpy`` fallback.
 """
 from __future__ import annotations
 
+import warnings
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -492,8 +493,8 @@ def regress_lib_size(stats: _Stats) -> np.ndarray:
         return centred
     with np.errstate(divide="ignore", invalid="ignore"):
         ll = np.log(lib_size)
-    ll = ll - ll.mean()
-    denominator = float(np.sum(ll * ll))
+        ll = ll - ll.mean()
+        denominator = float(np.sum(ll * ll))
     if not np.isfinite(denominator):
         raise ValueError(
             "cannot regress library size: 'lib_size' contains zeros or "
@@ -665,7 +666,7 @@ def _network_heat(network, t, device):
         nz = np.flatnonzero(np.any(network, axis=0) | np.any(network, axis=1))
         if 0 < len(nz) < len(network):
             active = nz
-    if len(network) >= 8192:
+    if len(network) >= 8192 and torch.device(device).type == "cuda":
         torch.cuda.empty_cache()
     if active is None:
         mat = torch.tensor(network, dtype=torch.float64, device=device)
@@ -789,6 +790,13 @@ def hk_manifold_alignment(
                 "'gene_names' does not match the dimension of 'wt_network'"
             )
 
+    if network.shape[0] == 0:
+        raise ValueError("'wt_network' must be a square matrix with at least one row")
+    if H is None:
+        t = _validate_t(t)
+        if not np.all(np.isfinite(network)):
+            raise ValueError("'wt_network' contains non-finite values")
+
     # --- knockouts ---------------------------------------------------------
     ko_sets = [[gene] for gene in genes] if gKO is None else _as_ko_sets(gKO)
     gene_position = {gene: index for index, gene in enumerate(genes)}
@@ -854,6 +862,12 @@ def hk_manifold_alignment(
         np.fill_diagonal(network_free, 0.0)
         kernel = heat_kernel(network_free, t=t)
     elif torch is not None and torch.is_tensor(H):
+        if H.ndim != 2 or H.shape[0] != H.shape[1]:
+            raise ValueError("'H' must be a square matrix")
+        if H.shape[0] != len(genes):
+            raise ValueError(
+                "'H' has a different number of genes than the WT network"
+            )
         kernel = H.detach().cpu().numpy()
         kernel_genes = list(genes)
     else:
@@ -926,7 +940,8 @@ def _correlation_device() -> Optional[torch.device]:
 
 def _pearson_correlation_numpy(matrix: np.ndarray) -> np.ndarray:
     """Reference ``np.corrcoef`` implementation with NA (NaN) set to zero."""
-    with np.errstate(invalid="ignore", divide="ignore"):
+    with warnings.catch_warnings(), np.errstate(invalid="ignore", divide="ignore"):
+        warnings.simplefilter("ignore", RuntimeWarning)
         correlation = np.corrcoef(matrix)
     correlation = np.atleast_2d(correlation)
     # R: R[is.na(R)] <- 0
@@ -1133,13 +1148,24 @@ def _direction_gpu(
     L, mu, sd, lib_t = _log_cpm_gpu(counts, gene_names, device)
     centred = L.sub_(mu[:, None])
     n_cells = int(L.shape[1])
-    if regress_lib_size and n_cells > 1:
-        ll = torch.log(lib_t)
-        ll = ll - ll.mean()
-        denominator = (ll * ll).sum()
-        if float(denominator) > 0.0:
-            beta = (centred @ ll) / denominator
-            centred = centred - beta[:, None] * ll[None, :]
+    if regress_lib_size and n_cells > 0:
+        if bool((lib_t <= 0).any()) or not bool(torch.isfinite(lib_t).all()):
+            raise ValueError(
+                "cannot regress library size: 'lib_size' contains zeros or "
+                "non-finite values"
+            )
+        if n_cells > 1:
+            ll = torch.log(lib_t)
+            ll = ll - ll.mean()
+            denominator = (ll * ll).sum()
+            if not bool(torch.isfinite(denominator)):
+                raise ValueError(
+                    "cannot regress library size: 'lib_size' contains zeros or "
+                    "non-finite values"
+                )
+            if float(denominator) > 0.0:
+                beta = (centred @ ll) / denominator
+                centred = centred - beta[:, None] * ll[None, :]
 
     if n_cells < 2:
         correlation = torch.zeros((L.shape[0], L.shape[0]),
@@ -1215,6 +1241,7 @@ def knockout_direction(
         negative = predicted down. Index named by the knocked-out genes
         (joined with ``"+"``), columns named by ``genes``.
     """
+    t = _validate_t(t)
     if genes is None:
         if isinstance(counts, pd.DataFrame):
             genes = list(counts.index)

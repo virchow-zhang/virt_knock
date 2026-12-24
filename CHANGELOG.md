@@ -1,8 +1,61 @@
 # Changelog
 
 All notable changes to `virt_knock`. This project follows the scTenifoldKnk
-algorithm; version 0.6.2 adds a device-tensor interface so the heat kernel and
-hk alignment can stay on the GPU.
+algorithm.
+
+## 0.6.3 — R integer-seed parity, 20k-gene V100 capacity, and validation hardening
+
+### Added
+
+- **Independent R >= 3.6 RNG stream (`rng_mode="r"`, default)**: `RStream` in
+  `virt_knock/_rng.py` ports R's `MT19937` seeding, `R_unif_index` rejection
+  sampling for cell bootstraps, and two-uniform Inversion normal variates for
+  CP-ALS factor initialization (`rng_mode="numpy"` retains historical NumPy
+  streams).
+- **Optional R spectral alignment (`r_numerics=True`, `--r-numerics`)**:
+  delegates final heat-kernel or RSpectra directed manifold eigensolves to
+  `Rscript` when round-off-level numerical parity checks against R are needed.
+- **20,000-gene FP64 capacity optimizations on a 16 GB V100**:
+  - lossless CSR packing (`_pack_network`) for large exact PC networks, now
+    also preserved when `prior_network` is provided via sparse `PriorEdges`;
+  - adaptive dense / CSR / streamed slice storage in `tensor_decompose_cp`;
+  - cell-side dual Gram evaluation (`_dual_direction`) for `knockout_direction`
+    when cells are fewer than genes;
+  - matrix-free ARPACK + CUDA `matvec` partial eigensolver
+    (`_partial_alignment`) for large directed manifold alignments (`n >= 4096`),
+    with residual verification and Krylov subspace retry;
+  - isolated zero row/column pruning and tiled reconstruction in `_network_heat`.
+- **CLI & batch flags**: `--td-max-error`, `--no-outlier-filter`,
+  `--min-exp-avg`, `--min-exp-sum` in `virt_knock`; `--empirical-null` and
+  `--strict-lambda` in `examples/batch_tf_knockout.py`; GitHub Actions CI.
+
+### Fixed
+
+- Directed manifold alignment now uses `torch.linalg.eig` (selecting modes by
+  smallest positive real part after canonical label ordering) unless the joint
+  Laplacian is strictly symmetric, and `_dense_alignment` raises `RuntimeError`
+  when fewer than `d` valid modes exist.
+- Unified GPU and CPU input validation in `hk_manifold_alignment` and
+  `knockout_direction` (invalid diffusion time `t`, non-finite `wt_network`,
+  mismatched tensor `H` dimensions, and zero/non-finite cell library sizes
+  under `regress_lib_size=True`).
+- `build_pc_networks(..., method="randomized")` now accepts `random_state=None`
+  and `np.random.Generator` without crashing and uses a local `torch.Generator`
+  instead of mutating global PyTorch RNG state.
+- `tensor_decompose_mean` accumulates in place and supports sparse CSR networks
+  without allocating a 3-D stacked copy in host memory.
+- `pc_network_exact` no longer repeats CPU standardization or dense `G × G`
+  `build_prior_matrix` allocations when running on CUDA.
+- `scTenifoldKnkCUDA` fails fast on duplicate gene names in `data.index`,
+  out-of-range R integer seeds, and empty post-QC matrices.
+- `examples/batch_tf_knockout.py` hashes all WT-affecting parameters and
+  post-QC gene/cell labels in the WT cache filename, uses embedding-scale
+  `noise_levels` in `--ma-method manifold` mode (avoiding false positives on
+  zero-outdegree TFs), and enables `_packed` sparse networks on CUDA.
+- Removed import-time process-global `warnings.filterwarnings("ignore",
+  category=RuntimeWarning)` side-effect from `virt_knock.core`.
+- Sanitized gene symbols containing path separators in CLI/example filenames
+  and standardized differential-regulation CSV exports (`index=False`).
 
 ## 0.6.2 — device-tensor API (no heat-kernel round trip)
 

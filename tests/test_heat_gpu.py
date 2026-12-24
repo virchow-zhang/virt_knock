@@ -93,9 +93,12 @@ def with_zero_variance_gene(counts: pd.DataFrame) -> pd.DataFrame:
 def _numpy_direction(
     monkeypatch, counts: pd.DataFrame, **kwargs
 ) -> pd.DataFrame:
-    """Run ``knockout_direction`` with the numpy correlation reference."""
+    """Run ``knockout_direction`` with the numpy/CPU reference path."""
+    import torch
+
     with monkeypatch.context() as patch:
         patch.setattr(heat, "_correlation_device", lambda: None)
+        patch.setattr(heat, "DEVICE", torch.device("cpu"))
         return knockout_direction(counts, **kwargs)
 
 
