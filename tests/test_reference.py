@@ -14,10 +14,11 @@ def load(name):
     return pd.read_csv(REF / (name + ".csv"), index_col=0)
 
 
-def test_pc_with_full_projection(monkeypatch):
+@pytest.mark.parametrize("solver", ["svd", "gram"])
+def test_pc_with_full_projection(monkeypatch, solver):
     monkeypatch.setattr(core, "DEVICE", core.torch.device("cpu"))
     net, = core.build_pc_networks(load("counts"), n_nets=1, n_samp_cells=None,
-                                  q=0, n_comp=3, verbose=False)
+                                  q=0, n_comp=3, verbose=False, pc_solver=solver)
     error = np.abs(net - load("pc").values).max()
     print("PC max absolute error", error)
     assert error < 5e-5
@@ -40,10 +41,11 @@ def test_r_directed_alignment_and_scores():
 
 
 @pytest.mark.skipif(not core.torch.cuda.is_available(), reason="requires CUDA")
-def test_cuda_pc_with_full_projection(monkeypatch):
+@pytest.mark.parametrize("solver", ["svd", "gram"])
+def test_cuda_pc_with_full_projection(monkeypatch, solver):
     monkeypatch.setattr(core, "DEVICE", core.torch.device("cuda"))
     net, = core.build_pc_networks(load("counts"), n_nets=1, n_samp_cells=None,
-                                  q=0, n_comp=3, verbose=False)
+                                  q=0, n_comp=3, verbose=False, pc_solver=solver)
     np.testing.assert_allclose(net, load("pc"), atol=5e-5, rtol=1e-4)
 
 

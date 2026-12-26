@@ -42,6 +42,8 @@ Examples:
                         help="Use all cells (one network unless -n is supplied)")
     parser.add_argument("--no-bootstrap", action="store_true",
                         help="Use all cells in each network (no cell subsampling)")
+    parser.add_argument("--pc-solver", choices=["svd", "gram"], default="svd",
+                        help="PC regression solver (gram is experimental)")
     parser.add_argument("--n-comp", type=int, default=3,
                         help="PC components per gene regression (default: 3)")
     parser.add_argument("--q", type=float, default=0.95,
@@ -121,7 +123,7 @@ Examples:
         ko_genes=resolved,
         n_nets=n_nets,
         n_samp_cells=n_samp_cells,
-        n_comp=args.n_comp,
+        pc_solver=args.pc_solver, n_comp=args.n_comp,
         q=args.q,
         strict_lambda=args.strict_lambda,
         ma_dim=args.ma_dim,

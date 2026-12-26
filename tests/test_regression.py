@@ -246,3 +246,20 @@ def test_enrichment_failure_is_visible(monkeypatch, tmp_path):
     df = pd.DataFrame({"Gene": ["A", "B"], "Z": [1., -1.]})
     with pytest.raises(RuntimeError, match="offline"):
         enrich.run_gsea_prerank(df, str(tmp_path), libraries=["test"], verbose=False)
+
+
+def test_gram_tail_batch_and_rank_deficiency():
+    rng = np.random.default_rng(512)
+    x = rng.poisson(50, (70, 10)).astype(np.float32)
+    x[1] = 0
+    x[2] = x[3]
+    x[:, 6:] = x[:, :4]
+    df = pd.DataFrame(x)
+    kwargs = dict(n_nets=1, n_samp_cells=None, n_comp=3, q=0, verbose=False)
+    ref, = core.build_pc_networks(df, **kwargs)
+    got, = core.build_pc_networks(df, pc_solver="gram", **kwargs)
+    assert np.isfinite(got).all()
+    np.testing.assert_array_equal(np.diag(got), 0.)
+    np.testing.assert_allclose(ref, got, atol=1e-4, rtol=1e-4)
+    with pytest.raises(ValueError, match="pc_solver"):
+        core.build_pc_networks(df, pc_solver="unknown", **kwargs)

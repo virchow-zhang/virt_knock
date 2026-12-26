@@ -66,3 +66,45 @@ PyTorch and CUDA versions, median times, peak allocation and any skipped tests.
 The benchmark covers QC through differential regulation, including CPU alignment.
 For independent randomized projections on CPU and GPU, identical seeds alone do
 not guarantee the same samples of random numbers. Compare full-rank controls first.
+
+## Measured RTX 4090 results
+
+The server ran 24 tests, including two CUDA coefficient comparisons against
+R. The Mac ran 22 tests and skipped those two. Hardware and runtime were one
+RTX 4090, driver 595.80, Python 3.12.11, PyTorch 2.13.0+cu132, NumPy 2.3.5,
+pandas 3.1.2, SciPy 1.18.1, four OpenMP/BLAS threads and a 56 GiB RAM limit.
+
+The synthetic workload uses 500 cells, one network, three components, q=0.95
+and a single target correlated with the first tenth of the genes. Measurements
+include QC, network construction, KO, CPU alignment and scoring, excluding
+startup, file I/O, data generation and enrichment.
+
+| Genes | CUDA SVD seconds | CUDA Gram seconds | SVD / Gram peak tensor MiB | SVD / Gram peak RSS MiB |
+|---:|---:|---:|---:|---:|
+| 2,000 | 2.82 | 1.00 | 235 / 228 | 1,217 / 1,249 |
+| 5,000 | 7.15 | 2.60 | 337 / 320 | 1,570 / 1,610 |
+| 10,000 | 21.82 | 12.12 | 660 / 626 | 2,875 / 2,915 |
+| 20,000 | 66.93 | 40.40 | 1,876 / 1,844 | 7,993 / 8,033 |
+
+Each stress case was timed once in a fresh process. Peak allocated CUDA tensor
+memory excludes the driver and some library workspaces. At 20,000 genes the
+Gram run spent 28.1 seconds in CPU alignment. Do not extrapolate the memory
+or speed to other cell counts, bootstrap sizes, networks or real datasets.
+
+For 2,000 genes with one warmup and three timed runs, the CPU medians were
+3.0093 s (SVD) and 0.8222 s (Gram), and the CUDA medians were 2.4351 s and
+0.6267 s. On CUDA the two solvers agreed on all 20 top genes as a set and
+all 28 FDR hits. Spearman correlation of distances was 0.99244. Small
+coefficient differences can change pruning and ranking. Keep SVD as the
+reference for sensitivity checks.
+
+Run each stress case from the project root with the following commands.
+
+```bash
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4
+for solver in svd gram; do
+  for genes in 2000 5000 10000 20000; do
+    python benchmark/scale.py --device cuda --genes "$genes" --cells 500 --pc-solver "$solver"
+  done
+done
+```

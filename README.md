@@ -1,7 +1,7 @@
 # virt_knock — CUDA-Accelerated Single-Cell Virtual Gene Knockout
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![CUDA](https://img.shields.io/badge/CUDA-12.x-green.svg)](https://developer.nvidia.com/cuda-toolkit)
+[![CUDA](https://img.shields.io/badge/CUDA-optional-green.svg)](https://developer.nvidia.com/cuda-toolkit)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)](https://pytorch.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
@@ -187,6 +187,17 @@ between 1 and `min(n_cells - 1, n_genes - 1)` for each sample. The high-level
 API streams networks into one accumulator. `build_pc_networks` still returns
 a list when all individual networks are needed.
 
+### Optional batched regression
+
+The default solver is `svd`. Set `--pc-solver gram` (Python API
+`pc_solver="gram"`) to fit a batch of projected regressions via small
+double-precision symmetric Gram matrices. This experimental option targets
+CUDA throughput. The directed network alignment uses the same general
+eigensolver in either mode. Building the Gram matrix squares the condition
+number. Minor differences can move edges across the pruning threshold, so
+check the sensitivity of your conclusions before switching solvers.
+Batch cache keys include the solver.
+
 ### Directed alignment
 
 The WT and KO networks need not be symmetric. We use a double-precision
@@ -243,6 +254,7 @@ Keep unrelated runs in separate directories. Older untracked files are left in p
 | `-c`, `--n-cells` | `500` | Cells per subsample |
 | `--all-cells` | `false` | Use all cells, defaulting to one network unless `-n` is set |
 | `--no-bootstrap` | `false` | Use all cells in each network (no cell subsampling) |
+| `--pc-solver` | `svd` | Regression solver, `svd` or experimental `gram` |
 | `--n-comp` | `3` | PC components per gene regression |
 | `--q` | `0.95` | Quantile threshold for edge pruning |
 | `--strict-lambda` | `0` | Direction pruning strength (0 = off) |

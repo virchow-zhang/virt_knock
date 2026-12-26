@@ -88,6 +88,8 @@ Examples:
                    help="Number of bootstrap PC networks (default: 10)")
     p.add_argument("-s", "--n-samp-cells", type=int, default=None,
                    help="Cells per subsample; omit for all cells (default)")
+    p.add_argument("--pc-solver", choices=["svd", "gram"], default="svd",
+                        help="PC regression solver (gram is experimental)")
     p.add_argument("--n-comp", type=int, default=3,
                    help="PC components per gene regression (default: 3)")
     p.add_argument("--q-thresh", type=float, default=0.95,
@@ -245,7 +247,7 @@ def main():
     config = {
         "matrix_sha256": input_sha, "cells_in_rows": args.cells_in_rows,
         "qc": qc_kws, "n_nets": args.n_nets, "n_samp_cells": args.n_samp_cells,
-        "n_comp": args.n_comp, "q": args.q_thresh, "seed": args.seed,
+        "pc_solver": args.pc_solver, "n_comp": args.n_comp, "q": args.q_thresh, "seed": args.seed,
         "version": __version__, "core_sha256": fingerprint(core.__file__),
     }
     saved = read_state(manifest)
@@ -258,7 +260,7 @@ def main():
     else:
         networks = iter_pc_networks(
             qc_data, n_nets=args.n_nets, n_samp_cells=args.n_samp_cells,
-            n_comp=args.n_comp, q=args.q_thresh, random_state=args.seed,
+            pc_solver=args.pc_solver, n_comp=args.n_comp, q=args.q_thresh, random_state=args.seed,
         )
         averaged = tensor_decompose_mean(networks, qc_data.index)
         del networks

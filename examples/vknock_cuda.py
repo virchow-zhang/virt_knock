@@ -33,6 +33,8 @@ def parse_args():
                    help="Bootstrap networks (default: 10)")
     p.add_argument("-c", "--n-cells", type=int, default=None,
                    help="Cells per subsample (default: all cells)")
+    p.add_argument("--pc-solver", choices=["svd", "gram"], default="svd",
+                        help="PC regression solver (gram is experimental)")
     p.add_argument("--n-comp", type=int, default=3)
     p.add_argument("--q", type=float, default=0.95,
                    help="Edge pruning quantile (default: 0.95)")
@@ -80,7 +82,7 @@ def main():
         ko_genes=resolved,
         n_nets=args.n_nets,
         n_samp_cells=args.n_cells,
-        n_comp=args.n_comp,
+        pc_solver=args.pc_solver, n_comp=args.n_comp,
         q=args.q,
         ma_dim=args.ma_dim,
         random_state=args.seed,

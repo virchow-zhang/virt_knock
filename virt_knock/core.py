@@ -136,6 +136,29 @@ def _standardize(X_t: torch.Tensor) -> torch.Tensor:
     return (X_t - means) / stds
 
 
+def _gram_regression(projected, indices, n_comp, n_cells):
+    """Batched truncated PCR on the small, symmetric left Gram matrices.
+
+    Each batch member has its own excluded response column. Save Q.T @ y,
+    then clear that column in a private double-precision copy of Q.T @ X.
+    For retained left modes U, coefficients are B.T U diag(1/s²) U.T Q.T y.
+    """
+    rows = torch.arange(len(indices), device=projected.device)
+    rhs = projected[rows, :, indices].double().unsqueeze(-1)
+    predictors = projected.to(dtype=torch.float64, copy=True)
+    predictors[rows, :, indices] = 0
+    gram = predictors @ predictors.transpose(1, 2)
+    values, modes = torch.linalg.eigh(gram)
+    values = values[:, -n_comp:]
+    modes = modes[:, :, -n_comp:]
+    rtol = torch.finfo(projected.dtype).eps * max(n_cells, projected.shape[-1]-1)
+    keep = values > rtol**2 * values[:, -1:]
+    inverse = torch.where(keep, values.reciprocal(), 0)
+    scores = (modes.transpose(1, 2) @ rhs) * inverse.unsqueeze(-1)
+    weights = predictors.transpose(1, 2) @ (modes @ scores)
+    return weights.squeeze(-1).to(projected.dtype)
+
+
 def _make_one_pc_network(
     data_np: np.ndarray,
     n_comp: int = N_COMP,
@@ -143,6 +166,7 @@ def _make_one_pc_network(
     scale_scores: bool = True,
     symmetric: bool = False,
     random_state: int = DEFAULT_RANDOM_SEED,
+    pc_solver: str = "svd",
 ) -> np.ndarray:
     """Build a single PC network on GPU via batched randomized-SVD regression.
 
@@ -154,6 +178,8 @@ def _make_one_pc_network(
         Xi_omega_k = XΩ - outer(x_k, ω_row_k).
     """
     n_genes, n_cells = data_np.shape
+    if pc_solver not in ("svd", "gram"):
+        raise ValueError("pc_solver must be 'svd' or 'gram'")
     max_rank = min(n_cells - 1, n_genes - 1)
     if not 1 <= n_comp <= max_rank:
         raise ValueError(f"n_comp must be between 1 and {max_rank} for this sample")
@@ -181,6 +207,11 @@ def _make_one_pc_network(
         QT_f = Q.transpose(1, 2).reshape(-1, X_std.shape[0])   # (bs*r, ncells)
         M_f = QT_f @ X_std                                     # (bs*r, n_genes)
         M = M_f.reshape(bs, Q.shape[-1], n_genes)              # (bs, r, n_genes)
+
+        if pc_solver == "gram":
+            A[batch_idx] = _gram_regression(M, batch_idx, n_comp, n_cells)
+            del Y, Q, M, M_f, QT_f, X_cols, omega_rows
+            continue
 
         for b in range(bs):
             k = batch_start + b
@@ -234,6 +265,7 @@ def build_pc_networks(
     random_state: int = DEFAULT_RANDOM_SEED,
     replace: bool = True,
     verbose: bool = True,
+    pc_solver: str = "svd",
 ) -> List[np.ndarray]:
     """Build multiple PC networks with cell subsampling (bootstrap).
 
@@ -252,6 +284,8 @@ def build_pc_networks(
         PC components per gene regression.
     q : float
         Quantile threshold for edge pruning.
+    pc_solver : str
+        "svd" (default) or "gram" (batched, experimental).
     symmetric : bool
         Force symmetric adjacency.
     scale_scores : bool
@@ -270,7 +304,7 @@ def build_pc_networks(
     """
     return list(iter_pc_networks(
         data_df, n_nets, n_samp_cells, n_comp, q, symmetric, scale_scores,
-        random_state, replace, verbose,
+        random_state, replace, verbose, pc_solver,
     ))
 
 
@@ -285,6 +319,7 @@ def iter_pc_networks(
     random_state: int = DEFAULT_RANDOM_SEED,
     replace: bool = True,
     verbose: bool = True,
+    pc_solver: str = "svd",
 ) -> Iterator[np.ndarray]:
     """Yield independent networks for streaming aggregation."""
     if n_nets < 1 or not 0 <= q <= 1:
@@ -326,7 +361,7 @@ def iter_pc_networks(
             data_sub,
             n_comp=n_comp, q=q,
             scale_scores=scale_scores, symmetric=symmetric,
-            random_state=random_state + net_i,
+            random_state=random_state + net_i, pc_solver=pc_solver,
         )
         if reorder:
             net = net[np.ix_(inverse, inverse)]
@@ -605,6 +640,8 @@ class scTenifoldKnkCUDA:
         PC components per gene regression.
     q : float
         Quantile threshold for edge pruning.
+    pc_solver : str
+        "svd" (default) or "gram" (batched, experimental).
     strict_lambda : float
         Direction pruning strength (0 = off).
     ma_dim : int
@@ -625,6 +662,7 @@ class scTenifoldKnkCUDA:
         ma_dim: int = MA_DIM,
         random_state: int = DEFAULT_RANDOM_SEED,
         qc_kws: Optional[dict] = None,
+        pc_solver: str = "svd",
     ):
         if not data.index.is_unique or data.index.hasnans:
             raise ValueError("Gene symbols must be unique and non-missing")
@@ -638,6 +676,7 @@ class scTenifoldKnkCUDA:
         self.n_nets = n_nets
         self.n_samp_cells = n_samp_cells
         self.n_comp = n_comp
+        self.pc_solver = pc_solver
         self.q = q
         self.strict_lambda = strict_lambda
         self.ma_dim = ma_dim
@@ -669,13 +708,13 @@ class scTenifoldKnkCUDA:
             raise ValueError(f"KO genes not found after QC: {missing}")
 
         # 2. PC networks
-        _tlog(f"Step 2/6: PC Network Construction ({DEVICE})")
+        _tlog(f"Step 2/6: PC Network Construction ({DEVICE}, {self.pc_solver})")
         t0 = time.perf_counter()
         networks = iter_pc_networks(
             self.qc_data,
             n_nets=self.n_nets,
             n_samp_cells=self.n_samp_cells,
-            n_comp=self.n_comp,
+            n_comp=self.n_comp, pc_solver=self.pc_solver,
             q=self.q,
             random_state=self.random_state,
         )

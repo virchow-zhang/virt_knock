@@ -29,7 +29,7 @@ def benchmark(data, device, args):
             start = time.perf_counter()
             with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 run = core.scTenifoldKnkCUDA(
-                    data, ["G0"], n_nets=args.nets, n_samp_cells=None, q=.9,
+                    data, ["G0"], pc_solver=args.pc_solver, n_nets=args.nets, n_samp_cells=None, q=.9,
                     qc_kws={"min_lib_size": 0},
                 )
                 dr = run.run()
@@ -54,6 +54,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--genes", type=int, default=300)
     parser.add_argument("--cells", type=int, default=500)
+    parser.add_argument("--pc-solver", choices=["svd", "gram"], default="svd",
+                        help="PC regression solver (gram is experimental)")
     parser.add_argument("--nets", type=int, default=2)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--device", choices=["cpu", "cuda", "both"], default="both")
@@ -63,7 +65,7 @@ def main():
     cuda = torch.cuda.is_available()
     if args.device == "cuda" and not cuda:
         parser.error("CUDA unavailable")
-    print(f"PyTorch {torch.__version__}, CPU threads {torch.get_num_threads()}")
+    print(f"PyTorch {torch.__version__}, CPU threads {torch.get_num_threads()}, solver {args.pc_solver}")
     print(f"Synthetic input {args.genes} genes x {args.cells} cells, {args.nets} nets")
     print(f"One warmup, {args.repeat} timed runs, no file I/O or enrichment")
     data = pd.DataFrame(np.random.default_rng(42).poisson(50, (args.genes, args.cells)),
