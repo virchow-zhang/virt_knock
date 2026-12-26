@@ -1,0 +1,89 @@
+{
+  "info": {
+    "device": "cuda",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "torch_threads": 8,
+    "python": "3.13.9",
+    "torch": "2.12.0+cu126",
+    "cuda_available": true,
+    "gpu": "Tesla V100-SXM2-16GB",
+    "gpu_memory_gb": 17.031102464,
+    "gpu_capability": [
+      7,
+      0
+    ],
+    "cuda_version": "12.6"
+  },
+  "config": {
+    "device": "cuda",
+    "genes": [
+      1000
+    ],
+    "cells": 5000,
+    "n_nets": 3,
+    "n_samp_cells": 500,
+    "n_comp": 3,
+    "q": 0.9,
+    "td_k": 3,
+    "td_max_iter": 1000,
+    "heat_t": 10.0,
+    "direction_t": 5.0,
+    "min_lib_size": 1000,
+    "min_percent": 0.05,
+    "top_genes": 0,
+    "seed": 42,
+    "matrix": null,
+    "sep": ",",
+    "transpose": false,
+    "skip_randomized": true,
+    "e2e": true,
+    "e2e_max_genes": 1500,
+    "output": "..\\measure\\cuda_0"
+  },
+  "sizes": [
+    {
+      "n_genes": 1000,
+      "n_cells": 5000,
+      "synthetic_s": 0.26592200000595767,
+      "qc_s": 0.04592410000623204,
+      "cpm_s": 0.011965600002440624,
+      "n_genes_qc": 1000,
+      "n_cells_qc": 4924,
+      "pc_exact_total_s": 0.5276064000063343,
+      "pc_exact_per_net_s": 0.17586880000211144,
+      "pc_exact_peak_gb": 0.089135616,
+      "cp_s": 0.04675090000091586,
+      "cp_fit": 0.5469020783764696,
+      "cp_peak_gb": 0.04051968,
+      "td_k": 3,
+      "heat_kernel_s": 0.020530300011159852,
+      "heat_kernel_peak_gb": 0.058082816,
+      "hk_all_knockouts_s": 0.23785860001225956,
+      "hk_all_knockouts_peak_gb": 0.255197696,
+      "hk_distances_shape": [
+        1000,
+        1000
+      ],
+      "direction_all_knockouts_s": 0.1522562000027392,
+      "direction_all_knockouts_peak_gb": 0.255205888,
+      "start_e2e": 1797919267.946427,
+      "e2e_single_heat_s": 0.7519040000042878,
+      "peak_single_heat_gb": 0.262744064,
+      "e2e_single_manifold_s": 1.5757758999970974,
+      "peak_single_manifold_gb": 0.247205888,
+      "e2e_tw100_s": 0.6636885000043549,
+      "peak_tw100_gb": 0.263197696,
+      "end_e2e": 1797919271.2789667
+    }
+  ],
+  "matmul": {
+    "seconds": 0.042207619998953304,
+    "tflops": 13.240517964809642,
+    "shape": [
+      832,
+      42507,
+      7901
+    ],
+    "dtype": "float32"
+  }
+}

@@ -1,0 +1,68 @@
+{
+  "heat": {
+    "Distance": {
+      "max_abs": 2.688821387764051e-17,
+      "max_scaled": 2.677025856844601e-17
+    },
+    "boxcox_transformed_distance": {
+      "max_abs": 2.688821387764051e-17,
+      "max_scaled": 2.677025856844601e-17
+    },
+    "Z": {
+      "max_abs": 3.95516952522712e-16,
+      "max_scaled": 3.7517312595866575e-16
+    },
+    "FC": {
+      "max_abs": 2.980232238769531e-07,
+      "max_scaled": 1.6598657587660662e-14
+    },
+    "p-value": {
+      "max_abs": 1.099120794378905e-14,
+      "max_scaled": 6.132063790299039e-15
+    },
+    "adjusted_p-value": {
+      "max_abs": 2.6201263381153694e-14,
+      "max_scaled": 1.3840027550600999e-14
+    },
+    "directionScore": {
+      "max_abs": 1.6653345369377348e-16,
+      "max_scaled": 1.6288241032372278e-16
+    },
+    "direction_changes": 0,
+    "fdr_changes": 0,
+    "top20_overlap": 20
+  },
+  "manifold": {
+    "Distance": {
+      "max_abs": 0.0,
+      "max_scaled": 0.0
+    },
+    "boxcox_transformed_distance": {
+      "max_abs": 0.0,
+      "max_scaled": 0.0
+    },
+    "Z": {
+      "max_abs": 0.0,
+      "max_scaled": 0.0
+    },
+    "FC": {
+      "max_abs": 0.0,
+      "max_scaled": 0.0
+    },
+    "p-value": {
+      "max_abs": 0.0,
+      "max_scaled": 0.0
+    },
+    "adjusted_p-value": {
+      "max_abs": 0.0,
+      "max_scaled": 0.0
+    },
+    "directionScore": {
+      "max_abs": 1.6653345369377348e-16,
+      "max_scaled": 1.6288241032372278e-16
+    },
+    "direction_changes": 0,
+    "fdr_changes": 0,
+    "top20_overlap": 20
+  }
+}
