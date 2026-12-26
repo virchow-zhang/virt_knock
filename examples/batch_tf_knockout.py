@@ -22,26 +22,28 @@ Examples:
 """
 
 import argparse
-import gc
+import hashlib
+import json
+from pathlib import Path
+from uuid import uuid4
 import os
 import sys
-import time
 import traceback
 from datetime import datetime
 
-import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
+from virt_knock import core, enrichment
 from virt_knock import (
     run_qc,
-    build_pc_networks,
+    iter_pc_networks,
     tensor_decompose_mean,
-    strict_direction,
+    prepare_wt,
+    __version__,
     virtual_knockout,
     manifold_alignment,
     differential_regulation,
@@ -63,6 +65,7 @@ Examples:
     )
     p.add_argument("-m", "--matrix", required=True,
                    help="Path to expression matrix CSV/CSV.GZ (genes x cells)")
+    p.add_argument("--cells-in-rows", action="store_true", help="Transpose cells x genes input")
     p.add_argument("-o", "--output", required=True,
                    help="Output directory")
     p.add_argument("-l", "--tf-list",
@@ -134,6 +137,43 @@ def load_tfs_from_file(tf_path, qc_genes):
     return qc_tfs
 
 
+def fingerprint(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def read_state(path):
+    try:
+        state = json.loads(path.read_text())
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(path, state):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+    tmp.replace(path)
+
+
+def write_csv(frame, path, **kwargs):
+    tmp = path.with_name(path.name + ".tmp")
+    frame.to_csv(tmp, **kwargs)
+    tmp.replace(path)
+
+
+def save_summary(out, rows):
+    table = pd.DataFrame(rows, columns=["TF", "n_sig", "n_total", "top_gene", "top_pval", "status"])
+    write_csv(table, out / "batch_log.tsv", sep="\t", index=False)
+    summary = table.dropna(subset=["n_total"])[["TF", "n_sig", "n_total"]].astype(
+        {"n_sig": int, "n_total": int}
+    )
+    write_csv(summary, out / "batch_summary.tsv", sep="\t", index=False)
+
+
 def main():
     args = parse_args()
     os.makedirs(args.output, exist_ok=True)
@@ -152,9 +192,13 @@ def main():
 
     # ── 1. Load ───────────────────────────────────────────────────────────
     print("\n[1] Loading expression matrix ...")
+    input_sha = fingerprint(args.matrix)
     data = pd.read_csv(args.matrix, index_col=0)
-    if data.shape[1] > data.shape[0]:
+    if args.cells_in_rows:
         data = data.T
+    if not data.index.is_unique or data.index.hasnans:
+        raise ValueError("Gene symbols must be unique and non-missing")
+    data.index = data.index.astype(str)
     print(f"    Loaded: {data.shape[0]:,} genes x {data.shape[1]:,} cells")
 
     # ── 2. QC ─────────────────────────────────────────────────────────────
@@ -195,160 +239,87 @@ def main():
 
     print(f"    First 30 TFs: {qc_tfs[:30]}")
 
-    # ── 4/5. Build WT tensor (cached) ─────────────────────────────────────
-    wt_path = os.path.join(args.output, "WT_tensor.csv.gz")
-
-    if os.path.exists(wt_path) and not args.force_wt:
-        print(f"\n[4/5] WT tensor already cached, loading ...")
+    out = Path(args.output)
+    wt_path = out / "WT_tensor.csv.gz"
+    manifest = out / "WT_manifest.json"
+    config = {
+        "matrix_sha256": input_sha, "cells_in_rows": args.cells_in_rows,
+        "qc": qc_kws, "n_nets": args.n_nets, "n_samp_cells": args.n_samp_cells,
+        "n_comp": args.n_comp, "q": args.q_thresh, "seed": args.seed,
+        "version": __version__, "core_sha256": fingerprint(core.__file__),
+    }
+    saved = read_state(manifest)
+    if (not args.force_wt and saved.get("config") == config and saved.get("generation")
+            and wt_path.exists() and saved.get("sha256") == fingerprint(wt_path)):
+        print("Loading verified WT cache")
         wt_tensor = pd.read_csv(wt_path, index_col=0)
-        print(f"    Loaded WT tensor: {wt_tensor.shape}")
+        wt_tensor.index = wt_tensor.index.astype(str)
+        wt_tensor = wt_tensor.astype("float32")
     else:
-        print(f"\n[4] Building {args.n_nets} PC networks ...")
-        print(f"    n_genes={qc_data.shape[0]}, n_cells={qc_data.shape[1]}, n_comp={args.n_comp}")
-
-        gene_names = qc_data.index.to_numpy()
-        t0 = time.perf_counter()
-        networks = build_pc_networks(
-            qc_data,
-            n_nets=args.n_nets,
-            n_samp_cells=args.n_samp_cells,
-            n_comp=args.n_comp,
-            q=args.q_thresh,
-            random_state=args.seed,
+        networks = iter_pc_networks(
+            qc_data, n_nets=args.n_nets, n_samp_cells=args.n_samp_cells,
+            n_comp=args.n_comp, q=args.q_thresh, random_state=args.seed,
         )
-        elapsed = time.perf_counter() - t0
-        print(f"    Built {len(networks)} networks in {elapsed:.1f}s ({elapsed/3600:.2f}h)")
-
-        print("\n[5] Building WT tensor (mean of networks) ...")
-        t0 = time.perf_counter()
-        wt_tensor = tensor_decompose_mean(networks, gene_names)
+        averaged = tensor_decompose_mean(networks, qc_data.index)
         del networks
+        wt_tensor = prepare_wt(averaged)
+        del averaged
+        write_csv(wt_tensor, wt_path, compression="gzip")
+        saved = {"config": config, "generation": uuid4().hex, "sha256": fingerprint(wt_path)}
+        write_state(manifest, saved)
 
-        gc.collect()
-        import torch
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            try:
-                torch.cuda.reset_peak_memory_stats()
-            except Exception:
-                pass
-            try:
-                print(f"    GPU memory: {torch.cuda.memory_allocated()/1e9:.2f} GB allocated, "
-                      f"{torch.cuda.memory_reserved()/1e9:.2f} GB reserved")
-            except Exception:
-                pass
-
-        wt_arr = strict_direction(wt_tensor.values, 0.0).T.copy()
-        np.fill_diagonal(wt_arr, 0)
-        wt_tensor = pd.DataFrame(wt_arr, index=wt_tensor.index, columns=wt_tensor.columns)
-
-        nnz = (wt_tensor.values != 0).sum()
-        print(f"    WT tensor: {wt_tensor.shape}, non-zero edges: {nnz:,}")
-        print(f"    Wall time: {time.perf_counter() - t0:.1f}s")
-
-        wt_tensor.to_csv(wt_path, compression="gzip")
-        print(f"    Saved: {wt_path}")
-
-    # ── 5. Batch KO loop ──────────────────────────────────────────────────
-    if args.no_resume:
-        done = set()
-    else:
-        done = set()
-        for d in os.listdir(args.output):
-            reg_path = os.path.join(args.output, d, f"knockout_{d}_d_regulation.csv")
-            if os.path.isdir(os.path.join(args.output, d)) and os.path.exists(reg_path):
-                done.add(d)
-
-    pending = [tf for tf in qc_tfs if tf not in done]
-    print(f"\n    Already done: {len(done)}  |  Pending: {len(pending)}")
-
-    results_summary = {}
-    failed = []
-    log_lines = []
-    t_start = time.perf_counter()
-
-    for i, tf in enumerate(pending):
-        tf_dir = os.path.join(args.output, tf)
-        print(f"\n{'=' * 70}")
-        print(f"  [{i+1}/{len(pending)}] KO: {tf}")
-        print(f"{'=' * 70}")
-
+    # A new WT invalidates every descendant, even for TFs omitted from this run.
+    dr_key = {"wt": saved["generation"], "ma_dim": args.ma_dim}
+    enrich_key = {"gsea": args.gsea_libs, "ora": args.ora_libs,
+                  "code": fingerprint(enrichment.__file__)}
+    rows, failed = [], []
+    for i, tf in enumerate(dict.fromkeys(qc_tfs), start=1):
+        if Path(tf).name != tf or tf in (".", ".."):
+            raise ValueError(f"Invalid TF name: {tf!r}")
+        folder = out / tf
+        folder.mkdir(exist_ok=True)
+        reg = folder / f"knockout_{tf}_d_regulation.csv"
+        progress = folder / "progress.json"
+        state = read_state(progress)
+        row = {"TF": tf}
+        print(f"[{i}/{len(qc_tfs)}] KO: {tf}")
         try:
-            t0 = time.perf_counter()
-            ko_tensor = virtual_knockout(wt_tensor, [tf])
-            print(f"    [KO] {time.perf_counter() - t0:.1f}s")
-
-            t0 = time.perf_counter()
-            ma_result = manifold_alignment(wt_tensor, ko_tensor, d=args.ma_dim)
-            print(f"    [MA] {time.perf_counter() - t0:.1f}s")
-
-            t0 = time.perf_counter()
-            d_reg = differential_regulation(ma_result, n_ko_genes=1, ko_genes=[tf])
-            print(f"    [DR] {time.perf_counter() - t0:.1f}s")
-            del ma_result
-
-            os.makedirs(tf_dir, exist_ok=True)
-            reg_path = os.path.join(tf_dir, f"knockout_{tf}_d_regulation.csv")
-            d_reg.to_csv(reg_path, index=False)
-
-            n_sig = (d_reg["adjusted_p-value"] < 0.05).sum()
-            results_summary[tf] = {"n_sig": n_sig, "n_total": len(d_reg)}
-
-            log_line = (
-                f"{tf}\t{n_sig}\t{len(d_reg)}\t"
-                f"{d_reg.iloc[0]['Gene']}\t{d_reg.iloc[0]['p-value']:.2e}\t"
-                f"{'OK' if not args.enrich else 'OK+ENRICH'}"
-            )
-            log_lines.append(log_line)
-            print(f"    Sig genes: {n_sig}/{len(d_reg)} (adj.p < 0.05)")
-
-            if args.enrich:
-                enrich_dir = os.path.join(tf_dir, "enrichment")
-                run_enrichment_all(
-                    dreg_df=d_reg,
-                    out_dir=enrich_dir,
-                    gsea_libraries=args.gsea_libs,
-                    ora_libraries=args.ora_libs,
-                    verbose=True,
-                )
-            del d_reg
-
+            if (not args.no_resume and state.get("dr") == dr_key and reg.exists()
+                    and state.get("sha256") == fingerprint(reg)):
+                print("  Reusing verified differential regulation")
+                dr = pd.read_csv(reg)
+            else:
+                ko = virtual_knockout(wt_tensor, [tf])
+                ma = manifold_alignment(wt_tensor, ko, d=args.ma_dim)
+                dr = differential_regulation(ma, ko_genes=[tf])
+                del ma, ko
+                write_csv(dr, reg, index=False)
+                state = {"dr": dr_key, "sha256": fingerprint(reg)}
+                write_state(progress, state)
+            row.update(n_sig=int((dr["adjusted_p-value"] < 0.05).sum()), n_total=len(dr),
+                       top_gene=dr.iloc[0]["Gene"], top_pval=dr.iloc[0]["p-value"], status="OK")
+            if args.enrich and dr["Z"].nunique() <= 1:
+                row["status"] = "OK+NO_SIGNAL"
+            elif args.enrich:
+                enrich_dir = folder / "enrichment"
+                if state.get("enrichment") != enrich_key or not enrich_dir.is_dir():
+                    run_enrichment_all(
+                        dreg_df=dr, out_dir=str(enrich_dir), gsea_libraries=args.gsea_libs,
+                        ora_libraries=args.ora_libs, verbose=True,
+                    )
+                    state["enrichment"] = enrich_key
+                    write_state(progress, state)
+                row["status"] = "OK+ENRICH"
         except Exception as exc:
-            print(f"    FAILED: {exc}")
             traceback.print_exc()
             failed.append(tf)
-            log_lines.append(f"{tf}\t0\t0\tN/A\tN/A\tFAILED:{exc}")
+            row["status"] = f"FAILED: {exc}"
+        rows.append(row)
 
-        if (i + 1) % 5 == 0:
-            with open(os.path.join(args.output, "batch_log.tsv"), "w") as f:
-                f.write("TF\tn_sig\tn_total\ttop_gene\ttop_pval\tstatus\n")
-                f.write("\n".join(log_lines) + "\n")
-            print(f"    [Log saved at {i+1}/{len(pending)}]")
-
-    total_elapsed = time.perf_counter() - t_start
-
-    # ── Final summary ─────────────────────────────────────────────────────
-    print(f"\n{'=' * 70}")
-    print(f"  BATCH COMPLETE")
-    print(f"  Finished:   {datetime.now():%Y-%m-%d %H:%M:%S}")
-    print(f"  Processed:  {len(pending) - len(failed)}/{len(pending)}")
-    print(f"  Total KO time: {total_elapsed/3600:.1f}h ({total_elapsed:.0f}s)")
+    save_summary(out, rows)
+    print(f"Completed {len(rows)-len(failed)}/{len(rows)} TFs")
     if failed:
-        print(f"  Failed TFs: {failed}")
-    print(f"{'=' * 70}")
-
-    with open(os.path.join(args.output, "batch_log.tsv"), "w") as f:
-        f.write("TF\tn_sig\tn_total\ttop_gene\ttop_pval\tstatus\n")
-        f.write("\n".join(log_lines) + "\n")
-
-    with open(os.path.join(args.output, "batch_summary.tsv"), "w") as f:
-        f.write("TF\tn_sig\tn_total\n")
-        for tf, info in sorted(results_summary.items()):
-            f.write(f"{tf}\t{info['n_sig']}\t{info['n_total']}\n")
-
-    print(f"\n  Log:     {os.path.join(args.output, 'batch_log.tsv')}")
-    print(f"  Summary: {os.path.join(args.output, 'batch_summary.tsv')}")
-    print(f"\n  Done.")
+        raise SystemExit(f"Failed TFs: {failed}")
 
 
 if __name__ == "__main__":

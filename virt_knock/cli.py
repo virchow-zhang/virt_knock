@@ -2,7 +2,6 @@
 
 import argparse
 import os
-import sys
 import time
 from datetime import datetime
 
@@ -35,12 +34,12 @@ Examples:
     parser.add_argument("--species", default=None,
                         choices=["human", "mouse"],
                         help="Species for enrichment databases (default: human)")
-    parser.add_argument("-n", "--n-nets", type=int, default=10,
-                        help="Number of bootstrap networks (default: 10)")
+    parser.add_argument("-n", "--n-nets", type=int, default=None,
+                        help="Number of networks (default: 10, or 1 with --all-cells)")
     parser.add_argument("-c", "--n-cells", type=int, default=500,
                         help="Cells per subsample (default: 500)")
     parser.add_argument("--all-cells", action="store_true",
-                        help="Use all cells (no subsampling)")
+                        help="Use all cells (one network unless -n is supplied)")
     parser.add_argument("--no-bootstrap", action="store_true",
                         help="Use all cells in each network (no cell subsampling)")
     parser.add_argument("--n-comp", type=int, default=3,
@@ -64,8 +63,11 @@ Examples:
 
     # Resolve arguments
     n_samp_cells = None if (args.all_cells or args.no_bootstrap) else args.n_cells
-    n_nets = args.n_nets
+    n_nets = args.n_nets if args.n_nets is not None else (1 if args.all_cells else 10)
     ko_genes = [g.strip() for g in args.genes.split(",")]
+
+    if any(not g or "/" in g or "\\" in g for g in ko_genes):
+        parser.error("Gene symbols must be non-empty and contain no path separators")
 
     # Defaults warning
     if not args.all_cells and not args.no_bootstrap and n_samp_cells <= 500:
@@ -96,6 +98,9 @@ Examples:
     data = pd.read_csv(args.input, sep=sep, index_col=0)
     print(f"  Loaded: {data.shape[0]} genes × {data.shape[1]} cells")
 
+    if not data.index.is_unique or data.index.hasnans:
+        parser.error("Gene symbols must be unique and non-missing")
+    data.index = data.index.astype(str)
     # Check KO genes (case-insensitive)
     resolved = []
     for g in ko_genes:
@@ -103,14 +108,12 @@ Examples:
             resolved.append(g)
         else:
             matches = [x for x in data.index if x.upper() == g.upper()]
-            if matches:
+            if len(matches) == 1:
                 print(f"  Note: '{g}' → '{matches[0]}'")
                 resolved.append(matches[0])
             else:
-                print(f"  Warning: '{g}' not found, skipping")
-    if not resolved:
-        print("  ERROR: no valid KO genes found")
-        sys.exit(1)
+                parser.error(f"Unknown or ambiguous KO gene: {g}")
+    resolved = list(dict.fromkeys(resolved))
 
     # Run pipeline
     sc = scTenifoldKnkCUDA(
@@ -140,7 +143,7 @@ Examples:
     os.makedirs(args.output, exist_ok=True)
     gene_tag = "_".join(resolved[:3])
     reg_path = os.path.join(args.output, f"knockout_{gene_tag}_d_regulation.csv")
-    result.to_csv(reg_path)
+    result.to_csv(reg_path, index=False)
     print(f"\n  Results saved to: {reg_path}")
 
     # Summary

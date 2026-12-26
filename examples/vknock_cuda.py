@@ -14,7 +14,6 @@ import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 from virt_knock import scTenifoldKnkCUDA
 
@@ -56,7 +55,8 @@ def main():
     print(f"  Output:  {args.output}")
     print("=" * 60)
 
-    data = pd.read_csv(args.matrix, index_col=0)
+    sep = "\t" if args.matrix.lower().endswith((".tsv", ".tsv.gz")) else ","
+    data = pd.read_csv(args.matrix, index_col=0, sep=sep)
     print(f"\n[1] Loaded: {data.shape[0]} genes x {data.shape[1]} cells")
 
     # Resolve KO genes (case-insensitive)
@@ -99,7 +99,7 @@ def main():
     os.makedirs(args.output, exist_ok=True)
     gene_tag = "_".join(resolved[:3])
     reg_path = os.path.join(args.output, f"knockout_{gene_tag}_d_regulation.csv")
-    result.to_csv(reg_path)
+    result.to_csv(reg_path, index=False)
     sc.wt_tensor.to_csv(os.path.join(args.output, f"knockout_{gene_tag}_WT_tensor.csv"))
 
     print(f"\n  Results saved to: {reg_path}")

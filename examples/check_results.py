@@ -32,6 +32,9 @@ def main():
         print(f"ERROR: unexpected format in {summary_path}")
         return
 
+    if s.empty:
+        print("No completed differential regulation results.")
+        return
     total_sig = s["n_sig"].sum()
     n_total = s["n_total"].iloc[0] if "n_total" in s.columns else "?"
     mean_sig = s["n_sig"].mean()

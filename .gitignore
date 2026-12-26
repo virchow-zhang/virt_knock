@@ -27,3 +27,7 @@ run_enrichment.py
 .idea/
 *.npz
 *.h5ad
+
+# Keep regression tests under version control
+!tests/test_*.py
+.pytest_cache/

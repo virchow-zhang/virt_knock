@@ -1,70 +1,42 @@
-# virt_knock — CUDA-Native Single-Cell Virtual Gene Knockout
+# virt_knock — CUDA-Accelerated Single-Cell Virtual Gene Knockout
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![CUDA](https://img.shields.io/badge/CUDA-12.x-green.svg)](https://developer.nvidia.com/cuda-toolkit)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)](https://pytorch.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
-GPU-accelerated implementation of the **scTenifoldKnk** algorithm (Osorio et al., *Patterns*, 2022) for predicting gene function via single-cell gene regulatory network perturbation.
+A Python workflow based on **scTenifoldKnk** (Osorio et al., 2022).
+It models perturbations in single-cell gene regulatory networks. PyTorch uses
+CUDA for PC network construction when available and falls back to CPU otherwise.
+The directed alignment and statistics run on CPU.
 
-> **~5× faster** than CPU-only implementations on real-world datasets.  
-> Scales to **50,000+ cells** and **20,000+ genes** on a single GPU.  
-> **v0.3.0** — Species-aware enrichment (human/mouse), `--species` CLI flag, tqdm progress bars, timestamped outputs.
+## How it works
 
----
+1. Filter a genes × cells expression matrix.
+2. Fit randomized principal component regressions to bootstrap samples.
+3. Average network weights and transpose so rows represent outgoing effects.
+4. Clear the target rows and compare the resulting network with the original.
+5. Rank genes by the distance between their paired embeddings and compute
+   chi-square p-values with Benjamini–Hochberg adjustment.
+6. Optionally run GSEA and ORA. ORA requires at least three distinct genes
+   passing the specified adjusted p-value cutoff. No nominal fallback is applied.
 
-## How It Works
-
-```
-Expression matrix          PC networks (bootstrap)        Manifold alignment          Differential regulation       Enrichment analysis
-(genes × cells)    ──►     (GPU randomized SVD)    ──►    (GPU Laplacian eigh)  ──►   (chi-square + FDR)    ──►   (GSEA + ORA)
-        │                          │                              │                          │                        │
-        ▼                          ▼                              ▼                          ▼                        ▼
-   QC filtering            Tensor decomposition            WT vs KO embedding         Ranked gene list          GO / KEGG / Reactome
-                          (bootstrap mean)                distance per gene           (p-value sorted)         pathway enrichment
-```
-
-The algorithm builds multiple gene regulatory networks from bootstrapped cell subsets, decomposes them into a wild-type tensor, simulates knockout by zeroing target gene rows, then measures the manifold embedding shift for every gene.
-
-## Why CUDA?
-
-The computational bottleneck is the **PC network construction**: for each of ~8,000 genes we regress it on all other genes via low-rank SVD. On a typical scRNA-seq matrix (8,000 genes × 42,000 cells), the core operation is:
-
-```
-M = Qᵀ @ X      (832 × 42,507) @ (42,507 × 7,901)  =  559 GFLOPs per batch
-                                                         × 124 batches
-                                                         ─────────────────
-                                                         69 TFLOPs total
-```
-
-| Backend | Throughput (FP32) | Per-batch latency | PC network (est.) |
-|---------|------------------:|------------------:|------------------:|
-| **GPU (V100)** | **14.1 TFLOPS** | 39.5 ms | **22.5 s** |
-| CPU (MKL, 12-core) | 496 GFLOPS | 1,128 ms | ~160 s |
-| **Speedup** | — | **29×** | **~7×** |
-
-> Benchmarked on TESLA V100-16GB (14.1 TFLOPS peak FP32) vs Intel Xeon (496 GFLOPS MKL).  
-> Matrix: (832 × 42,507) @ (42,507 × 7,901) = 559 GFLOPs per batch.
+**Method scope.** This variant uses the mean of the fitted networks. The
+[reference R pipeline](https://github.com/cran/scTenifoldKnk/blob/master/R/scTenifoldKnk.R)
+fits a low-rank CP tensor before averaging and rounding. QC, sampling, and
+randomized projection can also differ. Interpret results as model predictions.
+A high target rank is not a validation criterion.
 
 ## Installation
 
-```bash
-# Requires PyTorch with CUDA (see https://pytorch.org)
-pip install torch --index-url https://download.pytorch.org/whl/cu126
-
-# Install virt_knock with enrichment support
-pip install "virt_knock[enrich] @ git+https://github.com/virchow-zhang/virt_knock.git"
-
-# Or minimal install (no enrichment)
-pip install git+https://github.com/virchow-zhang/virt_knock.git
-```
-
-Or from source:
+From the root of this source tree, use Python 3.10+ and a compatible PyTorch build.
+For NVIDIA hardware, install the appropriate [PyTorch wheel](https://pytorch.org/get-started/locally/)
+for the machine first.
 
 ```bash
-git clone https://github.com/virchow-zhang/virt_knock.git
-cd virt_knock
-pip install -e ".[enrich]"
+python -m pip install .
+# Optional enrichment dependencies
+python -m pip install ".[enrich]"
 ```
 
 ## Quick Start
@@ -75,7 +47,7 @@ pip install -e ".[enrich]"
 # Knock out ETS1 with default bootstrap (10 nets × 500 cells)
 virt_knock -i expression.tsv -g ETS1
 
-# Use all cells with multi-network averaging (recommended for robust results)
+# Use all cells with multiple random projections
 virt_knock -i expression.tsv -g ETS1 --no-bootstrap -n 10
 
 # Knock out with automatic enrichment analysis (GSEA + ORA, human pathways)
@@ -91,11 +63,12 @@ virt_knock -i expression.tsv -g ETS1,FOXP3 -n 10 -c 500
 virt_knock -i expression.tsv -g ETS1 -o ./results
 ```
 
-> **Note**: Output directories are automatically timestamped (e.g., `output/ETS1_n10_20260607_120000/`).  
+> **Note**: Output directories are automatically timestamped (e.g., `output/ETS1_n10_20260607_120000/`).
 > Use `--no-timestamp` to disable.
-> 
-> **Subsampling warning**: When `-c ≤ 500`, the KO gene may not rank first due to insufficient signal.  
-> Consider `--all-cells` or `--no-bootstrap -n 10` for biologically robust results.
+>
+With `--all-cells`, one network is built by default. An explicit `-n`
+overrides this. With `--no-bootstrap`, the default remains ten networks.
+Unknown or ambiguous gene names stop the CLI before analysis.
 
 ### Python API
 
@@ -119,12 +92,6 @@ result = sc.run()
 
 # Top differentially regulated genes
 print(result.head(20))
-#         Gene  Distance       FC         p-value  adjusted_p-value
-# 0       Ets1  0.000146  696711.44  0.000000e+00      0.000000e+00
-# 1       Flt1  0.000003     372.41  5.578652e-83      2.203846e-79
-# 2      Mcf2l  0.000003     288.74  9.341104e-65      2.460135e-61
-# ...
-
 # Save results
 result.to_csv("knockout_results.csv")
 
@@ -165,9 +132,9 @@ For fine-grained control over each pipeline step:
 ```python
 from virt_knock import (
     run_qc,
-    build_pc_networks,
+    iter_pc_networks,
     tensor_decompose_mean,
-    strict_direction,
+    prepare_wt,
     virtual_knockout,
     manifold_alignment,
     differential_regulation,
@@ -176,16 +143,16 @@ from virt_knock import (
 # 1. QC
 qc_data = run_qc(data, min_lib_size=1000)
 
-# 2. Build PC networks (GPU)
-networks = build_pc_networks(qc_data, n_nets=10, n_samp_cells=500)
+# 2. Stream PC networks (CUDA or CPU)
+networks = iter_pc_networks(qc_data, n_nets=10, n_samp_cells=500)
 
-# 3. Tensor decomposition
-wt_tensor = tensor_decompose_mean(networks, qc_data.index)
+# 3. Average and orient the network
+wt_tensor = prepare_wt(tensor_decompose_mean(networks, qc_data.index))
 
 # 4. Knockout
 ko_tensor = virtual_knockout(wt_tensor, ["Ets1"])
 
-# 5. Manifold alignment (GPU)
+# 5. Directed manifold alignment (CPU)
 ma = manifold_alignment(wt_tensor, ko_tensor, d=2)
 
 # 6. Differential regulation
@@ -215,56 +182,52 @@ For each gene *k*, we regress its expression vector **y** on all other genes **X
 3. Batch the QR decompositions (64 genes per batch) using `torch.linalg.qr`
 4. Batch the back-projection **QᵀX** as a single large matmul
 
-This reduces the per-gene cost from O(cells × genes) to O(cells × rank + genes × rank²).
+The projection width is capped by the sample dimensions. Set `n_comp`
+between 1 and `min(n_cells - 1, n_genes - 1)` for each sample. The high-level
+API streams networks into one accumulator. `build_pc_networks` still returns
+a list when all individual networks are needed.
 
-### Benchmark
+### Directed alignment
 
-```
-Benchmark (TESLA V100-16GB, 42,507 cells × 7,901 genes)
-═══════════════════════════════════════════════════════════
+The WT and KO networks need not be symmetric. We use a double-precision
+general eigensolver with a column-degree Laplacian. For more than 256 genes
+and small embedding dimensions, a matrix-free SciPy ARPACK solver avoids
+constructing the full coupled matrix. Complex modes retain their imaginary
+components so distances are invariant to eigenvector phase. The R implementation
+takes real parts, so complex spectra can yield different scores.
+If the KO clears no edges, the result has zero distances and p-values of one.
 
-  Matmul core:                  GPU  39.5 ms  (14.1 TFLOPS)
-                                CPU 1128  ms  ( 496 GFLOPS)
-                                ═══════════════════════════
-                                GPU 29× faster
-
-  PC network (full pipeline):   GPU   22.5 s
-                                CPU  ~160  s  (estimated)
-                                ═══════════════════════════
-                                GPU  7× faster
-
-  virt_knock end-to-end:        GPU   47 s   (all steps)
-                                CPU  ~190 s  (estimated)
-                                ═══════════════════════════
-                                GPU  4× faster
-```
-
-## Batch Pipeline
-
-The `batch_tf_knockout.py` script runs virtual knockout on all TFs in a list, reusing the shared PC networks and WT tensor:
+### Tests and benchmark
 
 ```bash
-# Full analysis with enrichment (GSEA + ORA) — ~8 hours for ~130 TFs
-python batch_tf_knockout.py
-
-# GPU-only mode (skip enrichment) — ~25 minutes for ~130 TFs
-python batch_tf_knockout.py --no-enrich
-
-# Custom bootstrap parameters
-python batch_tf_knockout.py --no-enrich -n 20 -c 1000 --n-comp 5
+python -m pip install pytest
+python -m pytest -q
+python benchmark/bench.py --genes 300 --cells 500 --nets 2 --repeat 3
 ```
 
-| Mode | ~130 TFs (V100 GPU) | ~130 TFs (CPU estimate) | GPU speedup |
-|------|--------------------:|----------------------:|------------:|
-| With enrichment | ~8 h | ~13-15 h | ~1.7× |
-| Without enrichment | **~25 min** | ~7-8 h | **~18×** |
+The benchmark reports median elapsed time after warm-up, excluding file I/O
+and enrichment. It prints a ratio only when both CPU and CUDA runs complete.
+Use `--device cuda` to require GPU execution. See [VALIDATION.md](VALIDATION.md)
+for the R reference cases and the CUDA checklist.
 
-> Enrichment (GSEA + ORA via gseapy) is CPU-only and accounts for ~75% of the total runtime.  
-> If you only need differential regulation results, use `--no-enrich` and let the GPU do the heavy lifting.
+## Batch pipeline
 
-Configuration is set at the top of `batch_tf_knockout.py`: matrix path, TF list, output directory, and pipeline parameters.
+```bash
+python examples/batch_tf_knockout.py -m matrix.csv.gz -l tfs.txt -o results --no-enrich
+python examples/batch_tf_knockout.py -m matrix.csv.gz -l tfs.txt -o results -n 20 -s 1000 --n-comp 5
+```
 
-The script is **resume-friendly** — re-running it skips TFs whose `d_regulation.csv` already exists.
+Provide a CSV with genes in rows. Use `--cells-in-rows` only when needed.
+The TF file contains one symbol per line. Omitting it uses online discovery
+and requires gseapy, even with `--no-enrich`. Enrichment uses external services.
+
+The WT manifest checks input content, QC, network parameters, seed, version,
+source, and cached file content. A WT rebuild invalidates downstream results.
+Each TF records its differential regulation and enrichment progress separately.
+A failed enrichment can resume from its saved scores. Summaries include
+verified cached entries for the requested TF list. Use `--force-wt` to rebuild
+everything, or `--no-resume` to recompute TF results using the validated WT.
+Keep unrelated runs in separate directories. Older untracked files are left in place.
 
 ## CLI Reference
 
@@ -278,7 +241,7 @@ The script is **resume-friendly** — re-running it skips TFs whose `d_regulatio
 | `--species` | `human` | Species for enrichment databases (`human` or `mouse`) |
 | `-n`, `--n-nets` | `10` | Number of bootstrap networks |
 | `-c`, `--n-cells` | `500` | Cells per subsample |
-| `--all-cells` | `false` | Use all cells (equivalent to `--no-bootstrap` with `-n 1`) |
+| `--all-cells` | `false` | Use all cells, defaulting to one network unless `-n` is set |
 | `--no-bootstrap` | `false` | Use all cells in each network (no cell subsampling) |
 | `--n-comp` | `3` | PC components per gene regression |
 | `--q` | `0.95` | Quantile threshold for edge pruning |
@@ -293,7 +256,7 @@ The script is **resume-friendly** — re-running it skips TFs whose `d_regulatio
 
 ```
 output/Ets1_n10_20260607_120000/
-├── knockout_Ets1_d_regulation.csv     # Differential regulation (7 columns: Gene, Distance, Z, FC, p-value, adjusted_p-value)
+├── knockout_Ets1_d_regulation.csv     # Differential regulation (7 columns: Gene, Distance, boxcox_transformed_distance, Z, FC, p-value, adjusted_p-value)
 └── enrichment/                          # Only when --enrich is used
     ├── gsea/
     │   ├── gsea_GO_Biological_Process_2023/

@@ -1,86 +1,83 @@
-#!/usr/bin/env python
-"""Benchmark GPU vs CPU performance for the core matmul in PC network construction.
+#!/usr/bin/env python3
+"""Time the real workflow on synthetic data, with an optional CUDA comparison."""
 
-Usage:  python benchmark/bench.py
-"""
-
-import time
+import argparse
+from contextlib import redirect_stdout, redirect_stderr
+from io import StringIO
+from pathlib import Path
+import statistics
 import sys
+import time
+
 import numpy as np
+import pandas as pd
 import torch
 
-N_RUNS_GPU = 30
-N_RUNS_CPU = 5
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from virt_knock import core
 
 
-def bench_matmul(n_cells: int, n_genes: int, batch: int = 64, r: int = 13):
-    """Benchmark the key matmul: (batch*r, n_cells) @ (n_cells, n_genes)."""
-    gflops = 2 * (batch * r) * n_cells * n_genes / 1e9
+def benchmark(data, device, args):
+    previous = core.DEVICE
+    core.DEVICE = torch.device(device)
+    try:
+        times = []
+        for i in range(args.repeat + 1):
+            if device == "cuda":
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+            start = time.perf_counter()
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                run = core.scTenifoldKnkCUDA(
+                    data, ["G0"], n_nets=args.nets, n_samp_cells=None, q=.9,
+                    qc_kws={"min_lib_size": 0},
+                )
+                dr = run.run()
+            if device == "cuda":
+                torch.cuda.synchronize()
+            elapsed = time.perf_counter() - start
+            if not np.isfinite(dr["Distance"]).all() or not dr["Distance"].max() > 0:
+                raise RuntimeError("Benchmark requires a finite, nonzero perturbation")
+            if i:
+                times.append(elapsed)
+            del run, dr
+        median = statistics.median(times)
+        print(f"{device} PC + CPU alignment and scoring, median {median:.4f} s")
+        if device == "cuda":
+            print(f"Last-run peak CUDA allocation {torch.cuda.max_memory_allocated()/2**20:.1f} MiB")
+        return median
+    finally:
+        core.DEVICE = previous
 
-    # ── GPU ──
-    if torch.cuda.is_available():
-        device = "cuda"
-        prop = torch.cuda.get_device_properties(0)
-        X = torch.randn(n_cells, n_genes, device=device, dtype=torch.float32)
-        QT = torch.randn(batch * r, n_cells, device=device, dtype=torch.float32)
 
-        # warmup
-        for _ in range(5):
-            _ = QT @ X
-        torch.cuda.synchronize()
-
-        t0 = time.perf_counter()
-        for _ in range(N_RUNS_GPU):
-            _ = QT @ X
-        torch.cuda.synchronize()
-        gpu_ms = (time.perf_counter() - t0) / N_RUNS_GPU * 1000
-        gpu_tflops = gflops / (gpu_ms / 1000) / 1000
-        del X, QT
-    else:
-        device = prop = gpu_ms = gpu_tflops = None
-
-    # ── CPU ──
-    X_c = torch.randn(n_cells, n_genes, dtype=torch.float32)
-    QT_c = torch.randn(batch * r, n_cells, dtype=torch.float32)
-
-    for _ in range(3):
-        _ = QT_c @ X_c
-
-    t0 = time.perf_counter()
-    for _ in range(N_RUNS_CPU):
-        _ = QT_c @ X_c
-    cpu_ms = (time.perf_counter() - t0) / N_RUNS_CPU * 1000
-    cpu_gflops = gflops / (cpu_ms / 1000)
-    del X_c, QT_c
-
-    # ── Report ──
-    print(f"\n{'='*65}")
-    print(f"  Matmul: ({batch*r},{n_cells}) @ ({n_cells},{n_genes})  =  {gflops:.1f} GFLOPs")
-    print(f"{'='*65}")
-    if device:
-        print(f"  GPU:  {prop.name}  |  {gpu_ms:6.1f} ms  |  {gpu_tflops:.2f} TFLOPS")
-    print(f"  CPU:  {cpu_ms:6.0f} ms  |  {cpu_gflops:.0f} GFLOPS")
-    if device:
-        print(f"  {'Speedup:':>6}  {cpu_ms/gpu_ms:.0f}x")
-    return cpu_ms / gpu_ms if device else 1.0
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--genes", type=int, default=300)
+    parser.add_argument("--cells", type=int, default=500)
+    parser.add_argument("--nets", type=int, default=2)
+    parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--device", choices=["cpu", "cuda", "both"], default="both")
+    args = parser.parse_args()
+    if args.repeat < 1 or args.genes < 4 or args.cells < 4 or args.nets < 1:
+        parser.error("Require >=4 genes and cells, >=1 network and repeat")
+    cuda = torch.cuda.is_available()
+    if args.device == "cuda" and not cuda:
+        parser.error("CUDA unavailable")
+    print(f"PyTorch {torch.__version__}, CPU threads {torch.get_num_threads()}")
+    print(f"Synthetic input {args.genes} genes x {args.cells} cells, {args.nets} nets")
+    print(f"One warmup, {args.repeat} timed runs, no file I/O or enrichment")
+    data = pd.DataFrame(np.random.default_rng(42).poisson(50, (args.genes, args.cells)),
+                        index=[f"G{i}" for i in range(args.genes)])
+    if args.device in ("cpu", "both"):
+        cpu_time = benchmark(data, "cpu", args)
+    if args.device in ("cuda", "both") and cuda:
+        print(f"GPU {torch.cuda.get_device_name(0)}, CUDA {torch.version.cuda}")
+        gpu_time = benchmark(data, "cuda", args)
+        if args.device == "both":
+            print(f"Measured CPU / CUDA time ratio {cpu_time/gpu_time:.2f}x")
+    elif args.device == "both":
+        print("CUDA unavailable. No speedup measurement.")
 
 
 if __name__ == "__main__":
-    print("virt_knock — GPU vs CPU Benchmark")
-    print(f"  PyTorch: {torch.__version__}")
-    if torch.cuda.is_available():
-        p = torch.cuda.get_device_properties(0)
-        print(f"  CUDA:    {torch.version.cuda}  |  GPU: {p.name} ({p.total_memory/1e9:.1f} GB)")
-    else:
-        print("  CUDA:    not available")
-
-    # Small matrix (500 cells, typical subsample)
-    bench_matmul(500, 7900)
-
-    # Full matrix (all cells)
-    su = bench_matmul(42507, 7901)
-
-    print(f"\n{'='*65}")
-    print(f"  Estimated PC network speedup (7901 genes): ~{su:.0f}x on matmul")
-    print(f"  Estimated end-to-end speedup: ~5-8x")
-    print(f"{'='*65}")
+    main()
